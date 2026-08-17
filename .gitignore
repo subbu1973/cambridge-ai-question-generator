@@ -1,0 +1,23 @@
+# Secrets
+.env
+
+# Uploaded question papers
+data/uploads/*
+!data/uploads/.gitkeep
+!data/uploads/mark_schemes/
+data/uploads/mark_schemes/*
+!data/uploads/mark_schemes/.gitkeep
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Streamlit
+.streamlit/secrets.toml
+data/processed/*
+!data/processed/.gitkeep
+!data/processed/mark_schemes/
+data/processed/mark_schemes/*
+!data/processed/mark_schemes/.gitkeep

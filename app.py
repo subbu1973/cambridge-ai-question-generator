@@ -1,0 +1,414 @@
+import re
+from pathlib import Path
+
+import streamlit as st
+
+from services.openai_service import (
+    AnalysisAPIError,
+    AnalysisValidationError,
+    InvalidPDFError,
+    InvalidMarkSchemeError,
+    MarkScheme,
+    MarkSchemeSaveError,
+    MissingAPIKeyError,
+    QuestionBank,
+    QuestionPart,
+    QuestionBankSaveError,
+    extract_question_bank,
+    extract_mark_scheme,
+    is_cambridge_mark_scheme,
+    match_cambridge_documents,
+    mark_scheme_json,
+    parse_cambridge_filename,
+    question_bank_json,
+    save_question_bank,
+    save_mark_scheme,
+    validate_mark_scheme_against_question_bank,
+)
+
+
+UPLOAD_DIR = Path("data/uploads")
+MARK_SCHEME_UPLOAD_DIR = UPLOAD_DIR / "mark_schemes"
+SUBJECTS = ("Chemistry", "Physics", "Biology")
+LEVELS = ("IGCSE Grade 9/10", "AS Level", "A Level")
+
+
+def safe_filename(filename: str) -> str:
+    name = Path(filename).name
+    return re.sub(r"[^A-Za-z0-9._-]", "_", name) or "question_paper.pdf"
+
+
+def save_uploaded_pdf(uploaded_file, directory: Path = UPLOAD_DIR) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    destination = directory / safe_filename(uploaded_file.name)
+    destination.write_bytes(uploaded_file.getbuffer())
+    return destination
+
+
+def display_mark_scheme_pairing(question_filename: str, mark_scheme_file) -> None:
+    st.subheader("Mark scheme pairing")
+    question_metadata = parse_cambridge_filename(question_filename)
+    mark_scheme_metadata = parse_cambridge_filename(mark_scheme_file.name)
+    if is_cambridge_mark_scheme(mark_scheme_file.name):
+        save_uploaded_pdf(mark_scheme_file, MARK_SCHEME_UPLOAD_DIR)
+
+    with st.container(border=True):
+        st.write(f"**Question paper:** {Path(question_filename).name}")
+        st.caption(
+            question_metadata.display_name
+            if question_metadata
+            else "Cambridge metadata could not be parsed."
+        )
+        st.write(f"**Mark scheme:** {Path(mark_scheme_file.name).name}")
+        st.caption(
+            mark_scheme_metadata.display_name
+            if mark_scheme_metadata
+            else "Cambridge metadata could not be parsed."
+        )
+        match = match_cambridge_documents(question_metadata, mark_scheme_metadata)
+        if match.is_match:
+            st.success("Pairing: MATCHED")
+        else:
+            st.warning(f"Pairing: NOT MATCHED — {match.status.replace('_', ' ')}")
+        st.write(f"**Reason:** {match.message}")
+
+
+def display_mark_scheme(mark_scheme: MarkScheme) -> None:
+    st.header("Mark Scheme Summary")
+    paper = mark_scheme.paper
+    summary_row = st.container(horizontal=True)
+    summary_row.metric("Syllabus", paper.syllabus_code)
+    summary_row.metric("Session/year", f"{paper.session} {paper.year}")
+    summary_row.metric(
+        "Paper/variant", f"Paper {paper.paper_number}, Variant {paper.variant}"
+    )
+    summary_row.metric(
+        "Total marks", paper.total_marks if paper.total_marks is not None else "—"
+    )
+    summary_row.metric("Entries", len(mark_scheme.entries))
+
+    if mark_scheme.validation and mark_scheme.validation.status != "pass":
+        st.warning(
+            f"Mark-scheme validation: {mark_scheme.validation.status.replace('_', ' ').upper()} "
+            f"({mark_scheme.validation.errors} errors, "
+            f"{mark_scheme.validation.warnings} warnings)"
+        )
+        with st.expander("Mark-scheme validation issues"):
+            st.dataframe(
+                [
+                    {
+                        "Severity": issue.severity.upper(),
+                        "Code": issue.code,
+                        "Question": issue.question_ref or "—",
+                        "Message": issue.message,
+                    }
+                    for issue in mark_scheme.validation.issues
+                ],
+                hide_index=True,
+                key="mark_scheme_validation_issues",
+            )
+
+    if mark_scheme.entries:
+        selected_index = st.selectbox(
+            "Select mark-scheme entry",
+            range(len(mark_scheme.entries)),
+            format_func=lambda index: mark_scheme.entries[index].question_ref or "—",
+            key="selected_mark_scheme_entry",
+        )
+        entry = mark_scheme.entries[selected_index]
+        st.subheader(f"Question {entry.question_ref or 'Unreferenced'}")
+        entry_details = st.container(horizontal=True)
+        entry_details.write(
+            f"**Marks:** {entry.marks if entry.marks is not None else '—'}"
+        )
+        entry_details.write(f"**Correct option:** {entry.correct_option or '—'}")
+        entry_details.write(f"**Source page:** {entry.source_page or '—'}")
+        st.write(f"**Answer text:** {entry.answer_text or '—'}")
+        if entry.mark_points:
+            st.write("**Mark points**")
+            for point in entry.mark_points:
+                code = f"{point.code}: " if point.code else ""
+                marks = f" [{point.marks} marks]" if point.marks is not None else ""
+                st.write(f"- {code}{point.text}{marks}")
+                if point.alternatives:
+                    st.caption(f"Alternatives: {', '.join(point.alternatives)}")
+                if point.instructions:
+                    st.caption(f"Instructions: {', '.join(point.instructions)}")
+        st.write(f"**Selection rule:** {entry.selection_rule or '—'}")
+        st.write(f"**Allow ECF:** {'Yes' if entry.allow_ecf else 'No'}")
+        st.write(
+            f"**Visual answer:** {'Yes' if entry.has_visual_answer else 'No'}"
+        )
+        st.write(f"**Extraction status:** {entry.extraction_status}")
+
+    json_text = mark_scheme_json(mark_scheme)
+    with st.expander("View mark-scheme JSON"):
+        st.json(mark_scheme.model_dump(mode="json"))
+    st.download_button(
+        "Download Mark Scheme JSON",
+        data=json_text,
+        file_name=f"{Path(mark_scheme.paper.original_filename).stem}.json",
+        mime="application/json",
+        key="download_mark_scheme",
+    )
+
+
+def display_structure_check(
+    mark_scheme: MarkScheme, question_bank: QuestionBank
+) -> None:
+    check = validate_mark_scheme_against_question_bank(mark_scheme, question_bank)
+    if not check.applicable:
+        return
+
+    st.header("Question / Mark Scheme Structure Check")
+    metrics = st.container(horizontal=True)
+    metrics.metric("Status", check.status.upper())
+    metrics.metric("Expected", check.expected_reference_count)
+    metrics.metric("Extracted", check.extracted_reference_count)
+    metrics.metric("Matched", check.matched_reference_count)
+    metrics.metric("Missing", len(check.missing_references))
+    metrics.metric("Extra", len(check.extra_references))
+    metrics.metric("Mark mismatches", check.mark_mismatches)
+    if check.issues:
+        with st.expander("Structural check issues"):
+            st.dataframe(
+                [
+                    {
+                        "Severity": issue.severity.upper(),
+                        "Code": issue.code,
+                        "Question": issue.question_ref or "—",
+                        "Message": issue.message,
+                    }
+                    for issue in check.issues
+                ],
+                hide_index=True,
+                key="mark_scheme_structure_issues",
+            )
+
+
+def display_analysis(bank: QuestionBank) -> None:
+    st.header("Paper Summary")
+    summary = bank.paper
+    summary_row = st.container(horizontal=True)
+    summary_row.metric("Subject", summary.subject)
+    summary_row.metric("Level", summary.level)
+    summary_row.metric("Syllabus code", summary.syllabus_code or "Not detected")
+    summary_row.metric("Total questions detected", summary.total_questions)
+
+    validation = bank.validation
+    if validation:
+        st.header("Extraction Validation")
+        if validation.status == "fail":
+            st.warning(
+                "Validation found errors. The extraction was saved for inspection."
+            )
+        validation_row = st.container(horizontal=True)
+        validation_row.metric("Status", validation.status.upper())
+        validation_row.metric(
+            "Questions",
+            f"{validation.extracted_question_count} / "
+            f"{validation.expected_question_count if validation.expected_question_count is not None else '—'}",
+        )
+        validation_row.metric(
+            "Marks",
+            f"{validation.extracted_total_marks if validation.extracted_total_marks is not None else '—'} / "
+            f"{validation.expected_total_marks if validation.expected_total_marks is not None else '—'}",
+        )
+        validation_row.metric("Errors", validation.errors)
+        validation_row.metric("Warnings", validation.warnings)
+        if validation.issues:
+            with st.expander("Validation issues"):
+                st.dataframe(
+                    [
+                        {
+                            "Severity": issue.severity.upper(),
+                            "Code": issue.code,
+                            "Question": issue.question_number or "—",
+                            "Message": issue.message,
+                        }
+                        for issue in validation.issues
+                    ],
+                    hide_index=True,
+                    key="validation_issues",
+                )
+
+    st.header("Question Analysis")
+    rows = [
+        {
+            "Question": question.question_number,
+            "Topic": question.topic,
+            "Subtopic": question.subtopic,
+            "Marks": question.marks,
+            "Type": question.question_type,
+            "Diagram": question.has_diagram,
+            "Table": question.has_table,
+            "Graph": question.has_graph,
+            "Calculation": question.has_calculation,
+        }
+        for question in bank.questions
+    ]
+    st.dataframe(rows, hide_index=True, key="question_analysis")
+
+
+def display_extracted_questions(bank: QuestionBank) -> None:
+    st.header("Extracted Questions")
+    selected_number = st.selectbox(
+        "Question number",
+        [question.question_number for question in bank.questions],
+        key="selected_question",
+    )
+    question = next(
+        item for item in bank.questions if item.question_number == selected_number
+    )
+
+    st.subheader(f"Question {question.question_number}")
+    st.write(f"**Topic:** {question.topic}")
+    st.write(f"**Subtopic:** {question.subtopic or 'Not determined'}")
+    marks = question.marks if question.marks is not None else "Not determined"
+    st.write(f"**Marks:** {marks}")
+    st.write(question.question_text)
+
+    def render_parts(parts: list[QuestionPart], depth: int = 0) -> None:
+        for part in parts:
+            marks = f" [{part.marks} marks]" if part.marks is not None else ""
+            indent = "&nbsp;" * (depth * 4)
+            st.markdown(f"{indent}({part.label}) {part.text}{marks}")
+            render_parts(part.subparts, depth + 1)
+
+    if question.parts:
+        render_parts(question.parts)
+
+    if question.options:
+        for label, text in question.options.model_dump().items():
+            st.write(f"**{label}.** {text or '[Could not be reliably extracted]'}")
+
+    details = st.container(horizontal=True)
+    details.write(f"**Source page:** {question.source_page or 'Not determined'}")
+    details.write(f"**Diagram:** {'Yes' if question.has_diagram else 'No'}")
+    details.write(f"**Table:** {'Yes' if question.has_table else 'No'}")
+    details.write(f"**Graph:** {'Yes' if question.has_graph else 'No'}")
+    details.write(f"**Calculation:** {'Yes' if question.has_calculation else 'No'}")
+    st.write(f"**Extraction status:** {question.extraction_status}")
+
+    if question.visuals:
+        st.write("**Visuals**")
+        for visual in question.visuals:
+            source_page = visual.source_page or "Not determined"
+            required = "Yes" if visual.required_to_answer else "No"
+            st.write(
+                f"- **{visual.visual_type.replace('_', ' ').title()}** "
+                f"(source page: {source_page}) — {visual.description}; "
+                f"required to answer: {required}"
+            )
+
+    json_text = question_bank_json(bank)
+    with st.expander("View extracted JSON"):
+        st.json(bank.model_dump(mode="json"))
+    st.download_button(
+        "Download Question Bank JSON",
+        data=json_text,
+        file_name=f"{Path(bank.paper.original_filename).stem}.json",
+        mime="application/json",
+    )
+
+
+st.set_page_config(page_title="Cambridge AI Question Generator", page_icon="📘")
+st.title("Cambridge AI Question Generator")
+st.session_state.setdefault("question_bank", None)
+st.session_state.setdefault("processed_path", None)
+st.session_state.setdefault("extracted_mark_scheme", None)
+st.session_state.setdefault("mark_scheme_processed_path", None)
+
+subject = st.selectbox("Subject", SUBJECTS)
+level = st.selectbox("Level", LEVELS)
+uploaded_file = st.file_uploader("Upload a question paper", type=["pdf"])
+mark_scheme_file = st.file_uploader(
+    "Upload a mark scheme (metadata pairing only)",
+    type=["pdf"],
+    key="mark_scheme_uploader",
+)
+
+if uploaded_file is not None and mark_scheme_file is not None:
+    display_mark_scheme_pairing(uploaded_file.name, mark_scheme_file)
+
+if st.button("Extract Mark Scheme"):
+    if mark_scheme_file is None:
+        st.warning("Please upload a mark-scheme PDF first.")
+    else:
+        try:
+            saved_mark_scheme = save_uploaded_pdf(
+                mark_scheme_file, MARK_SCHEME_UPLOAD_DIR
+            )
+            with st.spinner("Extracting Cambridge mark scheme..."):
+                mark_scheme = extract_mark_scheme(
+                    saved_mark_scheme,
+                    mark_scheme_file.name,
+                    question_bank=st.session_state.question_bank,
+                )
+                mark_scheme_path = save_mark_scheme(mark_scheme)
+            st.session_state.extracted_mark_scheme = mark_scheme
+            st.session_state.mark_scheme_processed_path = mark_scheme_path
+            st.success(f"Mark scheme saved to {mark_scheme_path}.")
+        except MissingAPIKeyError as exc:
+            st.error(str(exc))
+        except InvalidMarkSchemeError as exc:
+            st.error(str(exc))
+        except InvalidPDFError as exc:
+            st.error(f"Invalid PDF: {exc}")
+        except AnalysisAPIError as exc:
+            st.error(str(exc))
+        except AnalysisValidationError as exc:
+            st.error(f"Mark-scheme extraction validation failed: {exc}")
+        except MarkSchemeSaveError as exc:
+            st.error(str(exc))
+        except OSError:
+            st.error("The mark-scheme PDF could not be saved.")
+        except Exception:
+            st.error("An unexpected error occurred while extracting the mark scheme.")
+
+if st.button("Analyse Question Paper", type="primary"):
+    if uploaded_file is None:
+        st.warning("Please upload a PDF question paper first.")
+    elif is_cambridge_mark_scheme(uploaded_file.name):
+        st.warning("The question-paper upload contains a Cambridge mark scheme.")
+    else:
+        try:
+            saved_pdf = save_uploaded_pdf(uploaded_file)
+            with st.spinner("Analysing Cambridge question paper..."):
+                bank = extract_question_bank(
+                    saved_pdf, uploaded_file.name, subject, level
+                )
+                processed_path = save_question_bank(bank)
+            st.session_state.question_bank = bank
+            st.session_state.processed_path = processed_path
+            st.success(f"Question bank saved to {processed_path}.")
+        except MissingAPIKeyError as exc:
+            st.error(str(exc))
+        except InvalidPDFError as exc:
+            st.error(f"Invalid PDF: {exc}")
+        except AnalysisAPIError as exc:
+            st.error(str(exc))
+        except AnalysisValidationError as exc:
+            st.error(f"Extraction validation failed: {exc}")
+        except QuestionBankSaveError as exc:
+            st.error(str(exc))
+        except OSError:
+            st.error("The uploaded PDF could not be saved.")
+        except Exception:
+            st.error("An unexpected error occurred while extracting the paper.")
+
+if bank := st.session_state.question_bank:
+    display_analysis(bank)
+    display_extracted_questions(bank)
+
+if mark_scheme := st.session_state.extracted_mark_scheme:
+    display_mark_scheme(mark_scheme)
+
+if (
+    st.session_state.question_bank is not None
+    and st.session_state.extracted_mark_scheme is not None
+):
+    display_structure_check(
+        st.session_state.extracted_mark_scheme,
+        st.session_state.question_bank,
+    )
