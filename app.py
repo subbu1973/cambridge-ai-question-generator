@@ -3,6 +3,14 @@ from pathlib import Path
 
 import streamlit as st
 
+from services.guardrails import (
+    GuardrailResult,
+    guard_can_link_documents,
+    guard_can_map_to_syllabus,
+    guard_can_use_syllabus,
+    guard_question_bank_syllabus_compatibility,
+)
+
 from services.openai_service import (
     AnalysisAPIError,
     AnalysisValidationError,
@@ -375,6 +383,60 @@ def display_syllabus(syllabus: CambridgeSyllabus) -> None:
     )
 
 
+def display_guardrail_status(results: list[tuple[str, GuardrailResult]]) -> None:
+    if not results:
+        return
+    st.header("Guardrail Status")
+    status_row = st.container(horizontal=True)
+    for label, result in results:
+        status_row.metric(label, result.status.replace("_", " ").upper())
+
+    compatibility = next(
+        (result.compatibility for _, result in reversed(results) if result.compatibility),
+        None,
+    )
+    if compatibility is not None:
+        compatibility_row = st.container(horizontal=True)
+        compatibility_row.metric(
+            "Syllabus compatibility",
+            "PASS" if compatibility.syllabus_code_match else "FAIL",
+        )
+        compatibility_row.metric(
+            "Year compatibility",
+            compatibility.year_compatibility.replace("_", " ").upper(),
+        )
+        compatibility_row.metric(
+            "Component compatibility",
+            "PASS" if compatibility.component_found else "FAIL",
+        )
+        compatibility_row.metric(
+            "Curriculum scope",
+            ", ".join(compatibility.allowed_curriculum_levels) or "Practical/AO3",
+        )
+
+    issues = [
+        issue
+        for _, result in results
+        for issue in result.issues
+    ]
+    if issues:
+        with st.expander("Guardrail issues"):
+            st.dataframe(
+                [
+                    {
+                        "Severity": issue.severity.upper(),
+                        "Code": issue.code,
+                        "Source": issue.source or "—",
+                        "Message": issue.message,
+                        "Blocking": "Yes" if issue.blocking else "No",
+                    }
+                    for issue in issues
+                ],
+                hide_index=True,
+                key="guardrail_issues",
+            )
+
+
 def display_analysis(bank: QuestionBank) -> None:
     st.header("Paper Summary")
     summary = bank.paper
@@ -676,3 +738,52 @@ if linked_bank := st.session_state.linked_question_bank:
 
 if syllabus := st.session_state.extracted_syllabus:
     display_syllabus(syllabus)
+
+guardrail_results: list[tuple[str, GuardrailResult]] = []
+if st.session_state.extracted_syllabus is not None:
+    guardrail_results.append(
+        (
+            "Artifact integrity",
+            guard_can_use_syllabus(st.session_state.extracted_syllabus),
+        )
+    )
+if (
+    st.session_state.question_bank is not None
+    and st.session_state.extracted_mark_scheme is not None
+):
+    guardrail_results.append(
+        (
+            "Document identity",
+            guard_can_link_documents(
+                st.session_state.question_bank,
+                st.session_state.extracted_mark_scheme,
+            ),
+        )
+    )
+if (
+    st.session_state.linked_question_bank is not None
+    and st.session_state.extracted_syllabus is not None
+):
+    guardrail_results.append(
+        (
+            "Syllabus compatibility",
+            guard_can_map_to_syllabus(
+                st.session_state.linked_question_bank,
+                st.session_state.extracted_syllabus,
+            ),
+        )
+    )
+elif (
+    st.session_state.question_bank is not None
+    and st.session_state.extracted_syllabus is not None
+):
+    guardrail_results.append(
+        (
+            "Syllabus compatibility",
+            guard_question_bank_syllabus_compatibility(
+                st.session_state.question_bank,
+                st.session_state.extracted_syllabus,
+            ),
+        )
+    )
+display_guardrail_status(guardrail_results)
