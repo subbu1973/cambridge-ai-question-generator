@@ -21,6 +21,7 @@ MODEL = "gpt-5.6-terra"
 PROCESSED_DIR = Path("data/processed")
 MARK_SCHEME_PROCESSED_DIR = PROCESSED_DIR / "mark_schemes"
 LINKED_PROCESSED_DIR = PROCESSED_DIR / "linked"
+SYLLABUS_PROCESSED_DIR = PROCESSED_DIR / "syllabi"
 MAX_REASONABLE_PDF_PAGE = 10_000
 
 
@@ -53,6 +54,14 @@ class MarkSchemeSaveError(RuntimeError):
 
 
 class LinkedQuestionBankSaveError(RuntimeError):
+    pass
+
+
+class UnsupportedSyllabusError(RuntimeError):
+    pass
+
+
+class SyllabusSaveError(RuntimeError):
     pass
 
 
@@ -530,6 +539,349 @@ class LinkingResult(BaseModel):
     status: Literal["linked", "identity_mismatch", "duplicate_references"]
     message: str
     linked_question_bank: LinkedQuestionBank | None = None
+
+
+class SyllabusValidationIssue(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    severity: Literal["info", "warning", "error"]
+    code: str
+    message: str
+    path: str | None = None
+
+
+class SyllabusValidationSummary(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["pass", "pass_with_warnings", "fail"]
+    errors: int
+    warnings: int
+    infos: int
+    issues: list[SyllabusValidationIssue]
+
+
+class SyllabusLearningOutcome(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    outcome_id: str
+    topic_number: str
+    subtopic_number: str
+    outcome_number: str
+    curriculum_level: Literal["core", "supplement"]
+    text: str
+    source_page: int | None = Field(default=None, ge=1)
+
+
+class SyllabusSubtopic(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    subtopic_number: str
+    title: str
+    learning_outcomes: list[SyllabusLearningOutcome]
+    source_pages: list[Annotated[int, Field(ge=1)]] = Field(default_factory=list)
+
+
+class SyllabusTopic(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    topic_number: str
+    title: str
+    subtopics: list[SyllabusSubtopic]
+    source_pages: list[Annotated[int, Field(ge=1)]] = Field(default_factory=list)
+
+
+class SyllabusAssessmentObjective(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    code: str
+    title: str
+    description_points: list[str]
+
+
+class SyllabusComponent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    paper_number: str
+    name: str
+    duration_minutes: int | None = Field(default=None, ge=1)
+    total_marks: int | None = Field(default=None, ge=0)
+    assessment_objectives: list[str]
+    candidate_route: Literal["core", "extended", "all"]
+    notes: list[str]
+
+
+class CambridgeSyllabus(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    syllabus_code: str
+    subject: str
+    qualification: str
+    syllabus_version: str
+    exam_year_from: int
+    exam_year_to: int
+    sessions: list[str]
+    topics: list[SyllabusTopic]
+    assessment_objectives: list[SyllabusAssessmentObjective]
+    components: list[SyllabusComponent]
+    source_filename: str
+    validation: SyllabusValidationSummary | None = None
+
+
+class _SyllabusLearningOutcomeContent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    outcome_number: str
+    curriculum_level: Literal["core", "supplement"]
+    text: str
+    source_page: int | None = Field(default=None, ge=1)
+
+
+class _SyllabusSubtopicContent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    subtopic_number: str
+    title: str
+    learning_outcomes: list[_SyllabusLearningOutcomeContent]
+
+
+class _SyllabusTopicContent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    topic_number: str
+    title: str
+    subtopics: list[_SyllabusSubtopicContent]
+
+
+class _CambridgeSyllabusExtraction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    detected_syllabus_code: str | None
+    detected_document_type: Literal[
+        "syllabus", "grade_descriptions", "practical_guidance", "other"
+    ]
+    topics: list[_SyllabusTopicContent]
+    assessment_objectives: list[SyllabusAssessmentObjective]
+    components: list[SyllabusComponent]
+
+
+EXPECTED_0620_TOPIC_TITLES = {
+    "1": "States of matter",
+    "2": "Atoms, elements and compounds",
+    "3": "Stoichiometry",
+    "4": "Electrochemistry",
+    "5": "Chemical energetics",
+    "6": "Chemical reactions",
+    "7": "Acids, bases and salts",
+    "8": "The Periodic Table",
+    "9": "Metals",
+    "10": "Chemistry of the environment",
+    "11": "Organic chemistry",
+    "12": "Experimental techniques and chemical analysis",
+}
+
+
+def generate_syllabus_outcome_id(
+    subtopic_number: str,
+    curriculum_level: Literal["core", "supplement"],
+    outcome_number: str,
+) -> str:
+    return (
+        f"0620_2023_2025_{subtopic_number}_{curriculum_level}_{outcome_number}"
+    )
+
+
+def _build_cambridge_syllabus(
+    extraction: _CambridgeSyllabusExtraction,
+    source_filename: str,
+) -> CambridgeSyllabus:
+    if (
+        extraction.detected_syllabus_code != "0620"
+        or extraction.detected_document_type != "syllabus"
+    ):
+        raise UnsupportedSyllabusError(
+            "UNSUPPORTED_SYLLABUS_FOR_CURRENT_POC: only the Cambridge IGCSE "
+            "Chemistry 0620 syllabus is supported."
+        )
+
+    topics: list[SyllabusTopic] = []
+    for topic_content in extraction.topics:
+        subtopics: list[SyllabusSubtopic] = []
+        for subtopic_content in topic_content.subtopics:
+            outcomes = [
+                SyllabusLearningOutcome(
+                    outcome_id=generate_syllabus_outcome_id(
+                        subtopic_content.subtopic_number,
+                        outcome.curriculum_level,
+                        outcome.outcome_number,
+                    ),
+                    topic_number=topic_content.topic_number,
+                    subtopic_number=subtopic_content.subtopic_number,
+                    outcome_number=outcome.outcome_number,
+                    curriculum_level=outcome.curriculum_level,
+                    text=outcome.text,
+                    source_page=outcome.source_page,
+                )
+                for outcome in subtopic_content.learning_outcomes
+            ]
+            source_pages = sorted(
+                {
+                    outcome.source_page
+                    for outcome in outcomes
+                    if outcome.source_page is not None
+                }
+            )
+            subtopics.append(
+                SyllabusSubtopic(
+                    subtopic_number=subtopic_content.subtopic_number,
+                    title=subtopic_content.title,
+                    learning_outcomes=outcomes,
+                    source_pages=source_pages,
+                )
+            )
+        topic_pages = sorted(
+            {page for subtopic in subtopics for page in subtopic.source_pages}
+        )
+        topics.append(
+            SyllabusTopic(
+                topic_number=topic_content.topic_number,
+                title=topic_content.title,
+                subtopics=subtopics,
+                source_pages=topic_pages,
+            )
+        )
+
+    syllabus = CambridgeSyllabus(
+        syllabus_code="0620",
+        subject="Chemistry",
+        qualification="Cambridge IGCSE",
+        syllabus_version="2",
+        exam_year_from=2023,
+        exam_year_to=2025,
+        sessions=["June", "November", "March (India only)"],
+        topics=topics,
+        assessment_objectives=extraction.assessment_objectives,
+        components=extraction.components,
+        source_filename=Path(source_filename).name,
+    )
+    syllabus.validation = validate_cambridge_syllabus(syllabus)
+    return CambridgeSyllabus.model_validate(syllabus.model_dump())
+
+
+def validate_cambridge_syllabus(
+    syllabus: CambridgeSyllabus,
+) -> SyllabusValidationSummary:
+    issues: list[SyllabusValidationIssue] = []
+
+    def add(severity: str, code: str, message: str, path: str | None = None) -> None:
+        issues.append(
+            SyllabusValidationIssue(
+                severity=severity, code=code, message=message, path=path
+            )
+        )
+
+    if syllabus.exam_year_from > syllabus.exam_year_to:
+        add("error", "INVALID_EXAM_YEAR_RANGE", "Exam-year range is invalid.")
+
+    seen_topics: set[str] = set()
+    seen_subtopics: set[str] = set()
+    seen_outcomes: set[str] = set()
+    for topic_index, topic in enumerate(syllabus.topics):
+        topic_path = f"topics[{topic_index}]"
+        if topic.topic_number in seen_topics:
+            add(
+                "error",
+                "DUPLICATE_TOPIC_NUMBER",
+                f"Topic number '{topic.topic_number}' is duplicated.",
+                topic_path,
+            )
+        seen_topics.add(topic.topic_number)
+        if not topic.title.strip():
+            add("error", "BLANK_TOPIC_TITLE", "Topic title is blank.", topic_path)
+        elif (
+            topic.topic_number in EXPECTED_0620_TOPIC_TITLES
+            and topic.title != EXPECTED_0620_TOPIC_TITLES[topic.topic_number]
+        ):
+            add(
+                "error",
+                "UNEXPECTED_TOPIC_TITLE",
+                (
+                    f"Topic {topic.topic_number} must retain the Cambridge title "
+                    f"'{EXPECTED_0620_TOPIC_TITLES[topic.topic_number]}'."
+                ),
+                topic_path,
+            )
+        for subtopic_index, subtopic in enumerate(topic.subtopics):
+            subtopic_path = f"{topic_path}.subtopics[{subtopic_index}]"
+            if subtopic.subtopic_number in seen_subtopics:
+                add(
+                    "error",
+                    "DUPLICATE_SUBTOPIC_NUMBER",
+                    f"Subtopic number '{subtopic.subtopic_number}' is duplicated.",
+                    subtopic_path,
+                )
+            seen_subtopics.add(subtopic.subtopic_number)
+            if not subtopic.title.strip():
+                add(
+                    "error",
+                    "BLANK_SUBTOPIC_TITLE",
+                    "Subtopic title is blank.",
+                    subtopic_path,
+                )
+            for outcome_index, outcome in enumerate(subtopic.learning_outcomes):
+                outcome_path = f"{subtopic_path}.learning_outcomes[{outcome_index}]"
+                if outcome.outcome_id in seen_outcomes:
+                    add(
+                        "error",
+                        "DUPLICATE_OUTCOME_ID",
+                        f"Outcome ID '{outcome.outcome_id}' is duplicated.",
+                        outcome_path,
+                    )
+                seen_outcomes.add(outcome.outcome_id)
+                if not outcome.text.strip():
+                    add(
+                        "error",
+                        "BLANK_OUTCOME_TEXT",
+                        "Learning-outcome text is blank.",
+                        outcome_path,
+                    )
+                expected_id = generate_syllabus_outcome_id(
+                    outcome.subtopic_number,
+                    outcome.curriculum_level,
+                    outcome.outcome_number,
+                )
+                if outcome.outcome_id != expected_id:
+                    add(
+                        "error",
+                        "OUTCOME_ID_INCONSISTENT",
+                        f"Outcome ID should be '{expected_id}'.",
+                        outcome_path,
+                    )
+
+    expected_topics = set(EXPECTED_0620_TOPIC_TITLES)
+    for topic_number in sorted(expected_topics - seen_topics, key=int):
+        add(
+            "error",
+            "EXPECTED_TOPIC_MISSING",
+            f"Expected top-level topic {topic_number} is missing.",
+        )
+    for topic_number in sorted(seen_topics - expected_topics):
+        add(
+            "warning",
+            "UNEXPECTED_TOPIC_NUMBER",
+            f"Unexpected top-level topic number '{topic_number}' was extracted.",
+        )
+
+    errors = sum(issue.severity == "error" for issue in issues)
+    warnings = sum(issue.severity == "warning" for issue in issues)
+    infos = sum(issue.severity == "info" for issue in issues)
+    status = "fail" if errors else "pass_with_warnings" if warnings else "pass"
+    return SyllabusValidationSummary(
+        status=status,
+        errors=errors,
+        warnings=warnings,
+        infos=infos,
+        issues=issues,
+    )
 
 
 def _canonical_question_node_map(
@@ -1201,6 +1553,105 @@ public MarkScheme model and do not add question_ref fields to entry-content slot
 """.strip()
 
 
+def _reject_clearly_unsupported_syllabus_filename(filename: str) -> None:
+    candidate_codes = re.findall(r"(?<!\d)([09]\d{3})(?!\d)", Path(filename).name)
+    if candidate_codes and "0620" not in candidate_codes:
+        raise UnsupportedSyllabusError(
+            "UNSUPPORTED_SYLLABUS_FOR_CURRENT_POC: only syllabus 0620 is "
+            "supported by the current POC."
+        )
+
+
+def extract_cambridge_syllabus(
+    pdf_path: Path,
+    original_filename: str | None = None,
+) -> CambridgeSyllabus:
+    """Extract the canonical 0620 2023-2025 syllabus taxonomy."""
+    source_filename = original_filename or pdf_path.name
+    _reject_clearly_unsupported_syllabus_filename(source_filename)
+    _validate_pdf(pdf_path)
+    client = create_openai_client()
+    uploaded_file_id: str | None = None
+    canonical_topics = "\n".join(
+        f"{number} {title}" for number, title in EXPECTED_0620_TOPIC_TITLES.items()
+    )
+    prompt = f"""
+Extract the Cambridge IGCSE Chemistry 0620 syllabus for examinations in 2023,
+2024 and 2025, Version 2. First classify the uploaded document. Set
+detected_document_type="syllabus" only for the actual syllabus, not grade
+descriptions, managing-practicals guidance, or another supporting publication.
+Set detected_syllabus_code from the document. Do not treat 9701 or any other
+syllabus as 0620.
+
+The primary taxonomy is only the numbered SUBJECT CONTENT section. It must contain
+these source-defined top-level topics, preserving their numbers and titles:
+{canonical_topics}
+
+For each topic, extract only its printed numbered subtopics and their learning
+outcomes. Preserve Cambridge wording, scientific notation, outcome numbering, and
+physical PDF source_page. Keep Core and Supplement outcomes as separate objects
+with curriculum_level="core" or "supplement". Do not assume every subtopic has
+both levels. Do not paraphrase unnecessarily, invent missing outcomes, create
+empty fake outcomes, or turn practical-assessment guidance into extra topics.
+
+Do not generate outcome IDs; local code assigns them deterministically. Extract
+the three assessment objectives AO1, AO2 and AO3 with their printed titles and
+description bullet points, but do not map outcomes to assessment objectives.
+
+Extract the printed component structure for Papers 1 through 6, including name,
+duration_minutes, total_marks, assessment-objective codes, candidate route, and
+concise notes. Reconcile these values only against the uploaded source. Use
+candidate_route="all" for practical components taken by all candidates. Use null
+when duration or marks cannot be read confidently. The source PDF remains the sole
+authority; do not use question papers, mark schemes, grade descriptions, or
+external knowledge to fill missing content.
+""".strip()
+
+    try:
+        with pdf_path.open("rb") as pdf_file:
+            uploaded = client.files.create(file=pdf_file, purpose="user_data")
+        uploaded_file_id = uploaded.id
+        response = client.responses.parse(
+            model=MODEL,
+            input=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_file", "file_id": uploaded_file_id},
+                        {"type": "input_text", "text": prompt},
+                    ],
+                }
+            ],
+            text_format=_CambridgeSyllabusExtraction,
+        )
+        if response.output_parsed is None:
+            raise AnalysisValidationError(
+                "OpenAI returned no structured syllabus data."
+            )
+        extraction = _CambridgeSyllabusExtraction.model_validate(
+            response.output_parsed
+        )
+        return _build_cambridge_syllabus(extraction, source_filename)
+    except (AnalysisValidationError, UnsupportedSyllabusError):
+        raise
+    except ValidationError as exc:
+        raise AnalysisValidationError(
+            "OpenAI returned data that did not match the syllabus schema."
+        ) from exc
+    except openai.APIError as exc:
+        raise AnalysisAPIError(
+            "OpenAI could not extract the syllabus. Please try again later."
+        ) from exc
+    except OSError as exc:
+        raise InvalidPDFError("The uploaded syllabus PDF could not be read.") from exc
+    finally:
+        if uploaded_file_id:
+            try:
+                client.files.delete(uploaded_file_id)
+            except openai.APIError:
+                pass
+
+
 def extract_mark_scheme(
     pdf_path: Path,
     original_filename: str,
@@ -1552,6 +2003,29 @@ def linked_question_bank_json(linked_bank: LinkedQuestionBank) -> str:
     return json.dumps(
         linked_bank.model_dump(mode="json"), ensure_ascii=False, indent=2
     )
+
+
+def cambridge_syllabus_json(syllabus: CambridgeSyllabus) -> str:
+    return json.dumps(
+        syllabus.model_dump(mode="json"), ensure_ascii=False, indent=2
+    )
+
+
+def save_cambridge_syllabus(syllabus: CambridgeSyllabus) -> Path:
+    destination = SYLLABUS_PROCESSED_DIR / (
+        f"{syllabus.syllabus_code}_{syllabus.exam_year_from}_"
+        f"{syllabus.exam_year_to}.json"
+    )
+    try:
+        SYLLABUS_PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
+        destination.write_text(
+            cambridge_syllabus_json(syllabus), encoding="utf-8"
+        )
+    except OSError as exc:
+        raise SyllabusSaveError(
+            f"Could not save the syllabus to {destination}."
+        ) from exc
+    return destination
 
 
 def save_linked_question_bank(linked_bank: LinkedQuestionBank) -> Path:

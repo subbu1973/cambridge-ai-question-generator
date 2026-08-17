@@ -14,6 +14,9 @@ data/uploads/*
 !data/uploads/mark_schemes/
 data/uploads/mark_schemes/*
 !data/uploads/mark_schemes/.gitkeep
+!data/uploads/syllabi/
+data/uploads/syllabi/*
+!data/uploads/syllabi/.gitkeep
 
 # Processed JSON
 data/processed/*
@@ -24,3 +27,6 @@ data/processed/mark_schemes/*
 !data/processed/linked/
 data/processed/linked/*
 !data/processed/linked/.gitkeep
+!data/processed/syllabi/
+data/processed/syllabi/*
+!data/processed/syllabi/.gitkeep

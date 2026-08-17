@@ -6,6 +6,7 @@ import streamlit as st
 from services.openai_service import (
     AnalysisAPIError,
     AnalysisValidationError,
+    CambridgeSyllabus,
     InvalidPDFError,
     InvalidMarkSchemeError,
     LinkedQuestionBank,
@@ -15,18 +16,23 @@ from services.openai_service import (
     MissingAPIKeyError,
     QuestionBank,
     QuestionPart,
+    SyllabusSaveError,
+    UnsupportedSyllabusError,
     QuestionBankSaveError,
     extract_question_bank,
     extract_mark_scheme,
+    extract_cambridge_syllabus,
     is_cambridge_mark_scheme,
     link_question_bank_and_mark_scheme,
     linked_question_bank_json,
     match_cambridge_documents,
     mark_scheme_json,
+    cambridge_syllabus_json,
     parse_cambridge_filename,
     question_bank_json,
     save_question_bank,
     save_mark_scheme,
+    save_cambridge_syllabus,
     save_linked_question_bank,
     validate_mark_scheme_against_question_bank,
 )
@@ -34,6 +40,7 @@ from services.openai_service import (
 
 UPLOAD_DIR = Path("data/uploads")
 MARK_SCHEME_UPLOAD_DIR = UPLOAD_DIR / "mark_schemes"
+SYLLABUS_UPLOAD_DIR = UPLOAD_DIR / "syllabi"
 SUBJECTS = ("Chemistry", "Physics", "Biology")
 LEVELS = ("IGCSE Grade 9/10", "AS Level", "A Level")
 
@@ -263,6 +270,111 @@ def display_linked_question_bank(linked_bank: LinkedQuestionBank) -> None:
     )
 
 
+def display_syllabus(syllabus: CambridgeSyllabus) -> None:
+    st.header("Syllabus Summary")
+    subtopic_count = sum(len(topic.subtopics) for topic in syllabus.topics)
+    outcomes = [
+        outcome
+        for topic in syllabus.topics
+        for subtopic in topic.subtopics
+        for outcome in subtopic.learning_outcomes
+    ]
+    core_count = sum(outcome.curriculum_level == "core" for outcome in outcomes)
+    supplement_count = sum(
+        outcome.curriculum_level == "supplement" for outcome in outcomes
+    )
+    metrics = st.container(horizontal=True)
+    metrics.metric("Qualification", syllabus.qualification)
+    metrics.metric("Subject", syllabus.subject)
+    metrics.metric("Syllabus code", syllabus.syllabus_code)
+    metrics.metric("Version", syllabus.syllabus_version)
+    metrics.metric(
+        "Exam years", f"{syllabus.exam_year_from}–{syllabus.exam_year_to}"
+    )
+    metrics.metric("Topics", len(syllabus.topics))
+    metrics.metric("Subtopics", subtopic_count)
+    metrics.metric("Outcomes", len(outcomes))
+    metrics.metric("Core", core_count)
+    metrics.metric("Supplement", supplement_count)
+    metrics.metric(
+        "Validation",
+        syllabus.validation.status.replace("_", " ").upper()
+        if syllabus.validation
+        else "—",
+    )
+
+    if syllabus.validation and syllabus.validation.issues:
+        with st.expander("Syllabus validation issues"):
+            st.dataframe(
+                [
+                    {
+                        "Severity": issue.severity.upper(),
+                        "Code": issue.code,
+                        "Path": issue.path or "—",
+                        "Message": issue.message,
+                    }
+                    for issue in syllabus.validation.issues
+                ],
+                hide_index=True,
+                key="syllabus_validation_issues",
+            )
+
+    topic_index = st.selectbox(
+        "Select syllabus topic",
+        range(len(syllabus.topics)),
+        format_func=lambda index: (
+            f"{syllabus.topics[index].topic_number} "
+            f"{syllabus.topics[index].title}"
+        ),
+        key="selected_syllabus_topic",
+    )
+    topic = syllabus.topics[topic_index]
+    if topic.subtopics:
+        subtopic_index = st.selectbox(
+            "Select syllabus subtopic",
+            range(len(topic.subtopics)),
+            format_func=lambda index: (
+                f"{topic.subtopics[index].subtopic_number} "
+                f"{topic.subtopics[index].title}"
+            ),
+            key="selected_syllabus_subtopic",
+        )
+        subtopic = topic.subtopics[subtopic_index]
+        st.subheader(f"{subtopic.subtopic_number} {subtopic.title}")
+        st.caption(
+            "Source pages: "
+            + (", ".join(map(str, subtopic.source_pages)) or "Not determined")
+        )
+        for level, label in (("core", "Core outcomes"), ("supplement", "Supplement outcomes")):
+            level_outcomes = [
+                outcome
+                for outcome in subtopic.learning_outcomes
+                if outcome.curriculum_level == level
+            ]
+            if level_outcomes:
+                st.write(f"**{label}**")
+                for outcome in level_outcomes:
+                    page = outcome.source_page or "—"
+                    st.write(
+                        f"- **{outcome.outcome_number}.** {outcome.text} "
+                        f"(page {page})"
+                    )
+
+    json_text = cambridge_syllabus_json(syllabus)
+    with st.expander("View syllabus JSON"):
+        st.json(syllabus.model_dump(mode="json"))
+    st.download_button(
+        "Download Syllabus JSON",
+        data=json_text,
+        file_name=(
+            f"{syllabus.syllabus_code}_{syllabus.exam_year_from}_"
+            f"{syllabus.exam_year_to}.json"
+        ),
+        mime="application/json",
+        key="download_syllabus",
+    )
+
+
 def display_analysis(bank: QuestionBank) -> None:
     st.header("Paper Summary")
     summary = bank.paper
@@ -397,6 +509,8 @@ st.session_state.setdefault("extracted_mark_scheme", None)
 st.session_state.setdefault("mark_scheme_processed_path", None)
 st.session_state.setdefault("linked_question_bank", None)
 st.session_state.setdefault("linked_processed_path", None)
+st.session_state.setdefault("extracted_syllabus", None)
+st.session_state.setdefault("syllabus_processed_path", None)
 
 subject = st.selectbox("Subject", SUBJECTS)
 level = st.selectbox("Level", LEVELS)
@@ -406,6 +520,43 @@ mark_scheme_file = st.file_uploader(
     type=["pdf"],
     key="mark_scheme_uploader",
 )
+
+st.header("Cambridge syllabus")
+syllabus_file = st.file_uploader(
+    "Upload Cambridge syllabus",
+    type=["pdf"],
+    key="syllabus_uploader",
+)
+if st.button("Extract Syllabus"):
+    if syllabus_file is None:
+        st.warning("Please upload the Cambridge 0620 syllabus PDF first.")
+    else:
+        try:
+            saved_syllabus = save_uploaded_pdf(syllabus_file, SYLLABUS_UPLOAD_DIR)
+            with st.spinner("Extracting Cambridge 0620 syllabus taxonomy..."):
+                syllabus = extract_cambridge_syllabus(
+                    saved_syllabus, syllabus_file.name
+                )
+                syllabus_path = save_cambridge_syllabus(syllabus)
+            st.session_state.extracted_syllabus = syllabus
+            st.session_state.syllabus_processed_path = syllabus_path
+            st.success(f"Syllabus saved to {syllabus_path}.")
+        except UnsupportedSyllabusError as exc:
+            st.error(str(exc))
+        except MissingAPIKeyError as exc:
+            st.error(str(exc))
+        except InvalidPDFError as exc:
+            st.error(f"Invalid PDF: {exc}")
+        except AnalysisAPIError as exc:
+            st.error(str(exc))
+        except AnalysisValidationError as exc:
+            st.error(f"Syllabus extraction validation failed: {exc}")
+        except SyllabusSaveError as exc:
+            st.error(str(exc))
+        except OSError:
+            st.error("The syllabus PDF could not be saved.")
+        except Exception:
+            st.error("An unexpected error occurred while extracting the syllabus.")
 
 if uploaded_file is not None and mark_scheme_file is not None:
     display_mark_scheme_pairing(uploaded_file.name, mark_scheme_file)
@@ -522,3 +673,6 @@ if (
 
 if linked_bank := st.session_state.linked_question_bank:
     display_linked_question_bank(linked_bank)
+
+if syllabus := st.session_state.extracted_syllabus:
+    display_syllabus(syllabus)
