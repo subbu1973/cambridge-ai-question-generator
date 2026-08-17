@@ -8,6 +8,8 @@ from services.openai_service import (
     AnalysisValidationError,
     InvalidPDFError,
     InvalidMarkSchemeError,
+    LinkedQuestionBank,
+    LinkedQuestionBankSaveError,
     MarkScheme,
     MarkSchemeSaveError,
     MissingAPIKeyError,
@@ -17,12 +19,15 @@ from services.openai_service import (
     extract_question_bank,
     extract_mark_scheme,
     is_cambridge_mark_scheme,
+    link_question_bank_and_mark_scheme,
+    linked_question_bank_json,
     match_cambridge_documents,
     mark_scheme_json,
     parse_cambridge_filename,
     question_bank_json,
     save_question_bank,
     save_mark_scheme,
+    save_linked_question_bank,
     validate_mark_scheme_against_question_bank,
 )
 
@@ -186,6 +191,78 @@ def display_structure_check(
             )
 
 
+def linking_block_reason(
+    question_bank: QuestionBank, mark_scheme: MarkScheme
+) -> str | None:
+    check = validate_mark_scheme_against_question_bank(mark_scheme, question_bank)
+    if not check.applicable:
+        return "Cannot link: question-paper and mark-scheme identities do not match."
+    if question_bank.validation and question_bank.validation.status == "fail":
+        return "Cannot link: question-paper validation failed."
+    if mark_scheme.validation and mark_scheme.validation.status == "fail":
+        return "Cannot link: mark-scheme validation failed."
+    if check.status != "pass":
+        return "Cannot link: mark-scheme structure check failed."
+    return None
+
+
+def display_linked_question_bank(linked_bank: LinkedQuestionBank) -> None:
+    st.header("Linked Question Bank Summary")
+    summary = linked_bank.summary
+    metrics = st.container(horizontal=True)
+    metrics.metric("Status", summary.status.replace("_", " ").upper())
+    metrics.metric("Expected refs", summary.expected_question_refs)
+    metrics.metric("Linked refs", summary.linked_refs)
+    metrics.metric("Question-only", summary.question_only_refs)
+    metrics.metric("Mark-scheme-only", summary.mark_scheme_only_refs)
+    metrics.metric("Mark mismatches", summary.mark_mismatches)
+    metrics.metric("Needs review", summary.review_items)
+
+    selected_index = st.selectbox(
+        "Select linked reference",
+        range(len(linked_bank.links)),
+        format_func=lambda index: linked_bank.links[index].question_ref,
+        key="selected_linked_reference",
+    )
+    link = linked_bank.links[selected_index]
+    with st.container(border=True):
+        st.subheader("Question")
+        st.write(f"**Reference:** {link.question_ref}")
+        st.write(f"**Question ID:** {link.question_id or '—'}")
+        st.write(f"**Text:** {link.question_text or '—'}")
+        if link.question_options is not None:
+            st.write("**Options:**")
+            st.json(link.question_options.model_dump())
+        st.write(f"**Marks:** {link.question_marks if link.question_marks is not None else '—'}")
+        st.write(f"**Source page:** {link.question_source_page or '—'}")
+        st.write(f"**Extraction status:** {link.question_extraction_status or '—'}")
+        st.caption(f"Source path: {link.question_path or '—'}")
+
+    with st.container(border=True):
+        st.subheader("Mark scheme")
+        st.write(f"**Marks:** {link.mark_scheme_marks if link.mark_scheme_marks is not None else '—'}")
+        st.write(f"**Correct option:** {link.correct_option or '—'}")
+        st.write(f"**Answer text:** {link.answer_text or '—'}")
+        if link.mark_points:
+            st.write("**Mark points:**")
+            for point in link.mark_points:
+                st.write(f"- {point.code + ': ' if point.code else ''}{point.text}")
+        st.write(f"**Selection rule:** {link.selection_rule or '—'}")
+        st.write(f"**Allow ECF:** {'Yes' if link.allow_ecf else 'No'}")
+        st.write(f"**Visual answer:** {'Yes' if link.has_visual_answer else 'No'}")
+        st.write(f"**Source page:** {link.mark_scheme_source_page or '—'}")
+        st.write(f"**Extraction status:** {link.mark_scheme_extraction_status or '—'}")
+        st.write(f"**Link status:** {link.link_status.replace('_', ' ')}")
+
+    st.download_button(
+        "Download Linked Question Bank JSON",
+        data=linked_question_bank_json(linked_bank),
+        file_name=f"{Path(linked_bank.question_bank_source_filename).stem}_linked.json",
+        mime="application/json",
+        key="download_linked_question_bank",
+    )
+
+
 def display_analysis(bank: QuestionBank) -> None:
     st.header("Paper Summary")
     summary = bank.paper
@@ -318,6 +395,8 @@ st.session_state.setdefault("question_bank", None)
 st.session_state.setdefault("processed_path", None)
 st.session_state.setdefault("extracted_mark_scheme", None)
 st.session_state.setdefault("mark_scheme_processed_path", None)
+st.session_state.setdefault("linked_question_bank", None)
+st.session_state.setdefault("linked_processed_path", None)
 
 subject = st.selectbox("Subject", SUBJECTS)
 level = st.selectbox("Level", LEVELS)
@@ -348,6 +427,8 @@ if st.button("Extract Mark Scheme"):
                 mark_scheme_path = save_mark_scheme(mark_scheme)
             st.session_state.extracted_mark_scheme = mark_scheme
             st.session_state.mark_scheme_processed_path = mark_scheme_path
+            st.session_state.linked_question_bank = None
+            st.session_state.linked_processed_path = None
             st.success(f"Mark scheme saved to {mark_scheme_path}.")
         except MissingAPIKeyError as exc:
             st.error(str(exc))
@@ -381,6 +462,8 @@ if st.button("Analyse Question Paper", type="primary"):
                 processed_path = save_question_bank(bank)
             st.session_state.question_bank = bank
             st.session_state.processed_path = processed_path
+            st.session_state.linked_question_bank = None
+            st.session_state.linked_processed_path = None
             st.success(f"Question bank saved to {processed_path}.")
         except MissingAPIKeyError as exc:
             st.error(str(exc))
@@ -412,3 +495,30 @@ if (
         st.session_state.extracted_mark_scheme,
         st.session_state.question_bank,
     )
+    block_reason = linking_block_reason(
+        st.session_state.question_bank,
+        st.session_state.extracted_mark_scheme,
+    )
+    if block_reason:
+        st.warning(block_reason)
+    if st.button(
+        "Link Question Paper and Mark Scheme",
+        disabled=block_reason is not None,
+    ):
+        result = link_question_bank_and_mark_scheme(
+            st.session_state.question_bank,
+            st.session_state.extracted_mark_scheme,
+        )
+        if result.status != "linked" or result.linked_question_bank is None:
+            st.error(f"Cannot link: {result.message}")
+        else:
+            try:
+                linked_path = save_linked_question_bank(result.linked_question_bank)
+                st.session_state.linked_question_bank = result.linked_question_bank
+                st.session_state.linked_processed_path = linked_path
+                st.success(f"Linked question bank saved to {linked_path}.")
+            except LinkedQuestionBankSaveError as exc:
+                st.error(str(exc))
+
+if linked_bank := st.session_state.linked_question_bank:
+    display_linked_question_bank(linked_bank)

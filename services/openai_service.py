@@ -20,6 +20,7 @@ from pydantic import (
 MODEL = "gpt-5.6-terra"
 PROCESSED_DIR = Path("data/processed")
 MARK_SCHEME_PROCESSED_DIR = PROCESSED_DIR / "mark_schemes"
+LINKED_PROCESSED_DIR = PROCESSED_DIR / "linked"
 MAX_REASONABLE_PDF_PAGE = 10_000
 
 
@@ -48,6 +49,10 @@ class InvalidMarkSchemeError(ValueError):
 
 
 class MarkSchemeSaveError(RuntimeError):
+    pass
+
+
+class LinkedQuestionBankSaveError(RuntimeError):
     pass
 
 
@@ -444,40 +449,176 @@ class QuestionBank(BaseModel):
         return self
 
 
-def _question_reference_details(
+class QuestionNodeInfo(BaseModel):
+    """Internal canonical question node used by the deterministic linker."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    question_ref: str
+    question_id: str | None
+    question_text: str | None
+    marks: int | None
+    source_page: int | None
+    question_path: str
+    has_visual_question: bool | None
+    extraction_status: str | None
+    options: MultipleChoiceOptions | None = None
+
+
+class QuestionMarkSchemeLink(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    question_ref: str
+    question_id: str | None
+    question_text: str | None
+    question_options: MultipleChoiceOptions | None = None
+    question_marks: int | None
+    mark_scheme_marks: int | None
+    marks_match: bool | None
+    question_source_page: int | None
+    mark_scheme_source_page: int | None
+    correct_option: Literal["A", "B", "C", "D"] | None
+    answer_text: str | None
+    mark_points: list[MarkSchemeMarkPoint] = Field(default_factory=list)
+    selection_rule: str | None
+    allow_ecf: bool
+    has_visual_question: bool | None
+    has_visual_answer: bool
+    question_extraction_status: str | None
+    mark_scheme_extraction_status: str | None
+    link_status: Literal[
+        "linked",
+        "question_only",
+        "mark_scheme_only",
+        "mark_mismatch",
+        "needs_review",
+    ]
+    question_path: str | None
+
+
+class LinkSummary(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["pass", "pass_with_warnings", "fail"]
+    expected_question_refs: int
+    linked_refs: int
+    question_only_refs: int
+    mark_scheme_only_refs: int
+    mark_mismatches: int
+    review_items: int
+
+
+class LinkedQuestionBank(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    identity_key: str
+    syllabus_code: str
+    year: str
+    session: str
+    paper: str
+    paper_number: str
+    variant: str
+    question_bank_source_filename: str
+    mark_scheme_source_filename: str
+    links: list[QuestionMarkSchemeLink]
+    summary: LinkSummary
+
+
+class LinkingResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["linked", "identity_mismatch", "duplicate_references"]
+    message: str
+    linked_question_bank: LinkedQuestionBank | None = None
+
+
+def _canonical_question_node_map(
     question_bank: QuestionBank,
-) -> dict[str, tuple[int | None, str]]:
-    """Map canonical leaf references to their marks and question wording."""
-    references: dict[str, tuple[int | None, str]] = {}
+) -> dict[str, QuestionNodeInfo]:
+    """Build the ordered canonical mark-bearing node map used across services."""
+    nodes: dict[str, QuestionNodeInfo] = {}
 
     def walk_parts(
+        question: ExtractedQuestion,
+        question_index: int,
         question_number: str,
         parts: list[QuestionPart],
         parent_ref: str = "",
+        parent_path: str = "",
     ) -> None:
-        for part in parts:
+        for part_index, part in enumerate(parts):
             label = part.label.strip()
             canonical_label = (
                 label if label.startswith("(") and label.endswith(")") else f"({label})"
             )
             part_ref = f"{parent_ref}{canonical_label}"
+            part_path = (
+                f"{parent_path}.subparts[{part_index}]"
+                if parent_path
+                else f"questions[{question_index}].parts[{part_index}]"
+            )
             if part.subparts:
-                walk_parts(question_number, part.subparts, part_ref)
-            else:
-                references[f"{question_number}{part_ref}"] = (
-                    part.marks,
-                    part.text,
+                walk_parts(
+                    question,
+                    question_index,
+                    question_number,
+                    part.subparts,
+                    part_ref,
+                    part_path,
+                )
+            elif part.marks is not None:
+                question_ref = f"{question_number}{part_ref}"
+                base_id = question.question_id or Path(
+                    question_bank.paper.original_filename
+                ).stem
+                nodes[question_ref] = QuestionNodeInfo(
+                    question_ref=question_ref,
+                    question_id=f"{base_id}:{question_ref}",
+                    question_text=part.text,
+                    marks=part.marks,
+                    source_page=part.source_page,
+                    question_path=part_path,
+                    has_visual_question=None,
+                    extraction_status=part.extraction_status,
                 )
 
-    for question in question_bank.questions:
+    for question_index, question in enumerate(question_bank.questions):
         if question.parts:
-            walk_parts(question.question_number, question.parts)
-        else:
-            references[question.question_number] = (
-                question.marks,
-                question.question_text,
+            walk_parts(
+                question,
+                question_index,
+                question.question_number,
+                question.parts,
             )
-    return references
+        elif question.marks is not None:
+            has_visual = bool(
+                question.visuals
+                or question.has_diagram
+                or question.has_table
+                or question.has_graph
+            )
+            nodes[question.question_number] = QuestionNodeInfo(
+                question_ref=question.question_number,
+                question_id=question.question_id,
+                question_text=question.question_text,
+                marks=question.marks,
+                source_page=question.source_page,
+                question_path=f"questions[{question_index}]",
+                has_visual_question=has_visual,
+                extraction_status=question.extraction_status,
+                options=question.options,
+            )
+    return nodes
+
+
+def _question_reference_details(
+    question_bank: QuestionBank,
+) -> dict[str, tuple[int | None, str]]:
+    """Map canonical mark-bearing references to marks and question wording."""
+    return {
+        reference: (node.marks, node.question_text or "")
+        for reference, node in _canonical_question_node_map(question_bank).items()
+    }
 
 
 def canonical_question_references(question_bank: QuestionBank) -> set[str]:
@@ -1234,6 +1375,199 @@ def mark_scheme_json(mark_scheme: MarkScheme) -> str:
     return json.dumps(
         mark_scheme.model_dump(mode="json"), ensure_ascii=False, indent=2
     )
+
+
+def link_question_bank_and_mark_scheme(
+    question_bank: QuestionBank,
+    mark_scheme: MarkScheme,
+) -> LinkingResult:
+    """Associate immutable extraction data by exact deterministic reference."""
+    question_identity = _question_bank_identity_key(question_bank)
+    if question_identity != mark_scheme.paper.identity_key:
+        return LinkingResult(
+            status="identity_mismatch",
+            message="Question-paper and mark-scheme identity keys do not match.",
+        )
+
+    question_nodes = _canonical_question_node_map(question_bank)
+    mark_scheme_entries: dict[str, MarkSchemeEntry] = {}
+    duplicate_refs: set[str] = set()
+    for entry in mark_scheme.entries:
+        if entry.question_ref in mark_scheme_entries:
+            duplicate_refs.add(entry.question_ref)
+        else:
+            mark_scheme_entries[entry.question_ref] = entry
+    if duplicate_refs:
+        return LinkingResult(
+            status="duplicate_references",
+            message=(
+                "Cannot link duplicate mark-scheme references: "
+                + ", ".join(sorted(duplicate_refs))
+            ),
+        )
+
+    links: list[QuestionMarkSchemeLink] = []
+    for question_ref, node in question_nodes.items():
+        entry = mark_scheme_entries.get(question_ref)
+        if entry is None:
+            links.append(
+                QuestionMarkSchemeLink(
+                    question_ref=question_ref,
+                    question_id=node.question_id,
+                    question_text=node.question_text,
+                    question_options=node.options,
+                    question_marks=node.marks,
+                    mark_scheme_marks=None,
+                    marks_match=None,
+                    question_source_page=node.source_page,
+                    mark_scheme_source_page=None,
+                    correct_option=None,
+                    answer_text=None,
+                    selection_rule=None,
+                    allow_ecf=False,
+                    has_visual_question=node.has_visual_question,
+                    has_visual_answer=False,
+                    question_extraction_status=node.extraction_status,
+                    mark_scheme_extraction_status=None,
+                    link_status="question_only",
+                    question_path=node.question_path,
+                )
+            )
+            continue
+
+        marks_match = (
+            node.marks == entry.marks
+            if node.marks is not None and entry.marks is not None
+            else None
+        )
+        if marks_match is False:
+            link_status = "mark_mismatch"
+        elif (
+            node.extraction_status == "needs_review"
+            or entry.extraction_status == "needs_review"
+        ):
+            link_status = "needs_review"
+        else:
+            link_status = "linked"
+        links.append(
+            QuestionMarkSchemeLink(
+                question_ref=question_ref,
+                question_id=node.question_id,
+                question_text=node.question_text,
+                question_options=node.options,
+                question_marks=node.marks,
+                mark_scheme_marks=entry.marks,
+                marks_match=marks_match,
+                question_source_page=node.source_page,
+                mark_scheme_source_page=entry.source_page,
+                correct_option=entry.correct_option,
+                answer_text=entry.answer_text,
+                mark_points=entry.mark_points,
+                selection_rule=entry.selection_rule,
+                allow_ecf=entry.allow_ecf,
+                has_visual_question=node.has_visual_question,
+                has_visual_answer=entry.has_visual_answer,
+                question_extraction_status=node.extraction_status,
+                mark_scheme_extraction_status=entry.extraction_status,
+                link_status=link_status,
+                question_path=node.question_path,
+            )
+        )
+
+    for question_ref, entry in mark_scheme_entries.items():
+        if question_ref in question_nodes:
+            continue
+        links.append(
+            QuestionMarkSchemeLink(
+                question_ref=question_ref,
+                question_id=None,
+                question_text=None,
+                question_marks=None,
+                mark_scheme_marks=entry.marks,
+                marks_match=None,
+                question_source_page=None,
+                mark_scheme_source_page=entry.source_page,
+                correct_option=entry.correct_option,
+                answer_text=entry.answer_text,
+                mark_points=entry.mark_points,
+                selection_rule=entry.selection_rule,
+                allow_ecf=entry.allow_ecf,
+                has_visual_question=None,
+                has_visual_answer=entry.has_visual_answer,
+                question_extraction_status=None,
+                mark_scheme_extraction_status=entry.extraction_status,
+                link_status="mark_scheme_only",
+                question_path=None,
+            )
+        )
+
+    question_only = sum(link.link_status == "question_only" for link in links)
+    mark_scheme_only = sum(
+        link.link_status == "mark_scheme_only" for link in links
+    )
+    mark_mismatches = sum(
+        link.link_status == "mark_mismatch" for link in links
+    )
+    review_items = sum(link.link_status == "needs_review" for link in links)
+    linked_refs = sum(
+        link.link_status in {"linked", "mark_mismatch", "needs_review"}
+        for link in links
+    )
+    if question_only or mark_scheme_only or mark_mismatches:
+        summary_status = "fail"
+    elif review_items:
+        summary_status = "pass_with_warnings"
+    else:
+        summary_status = "pass"
+
+    linked_bank = LinkedQuestionBank(
+        identity_key=mark_scheme.paper.identity_key,
+        syllabus_code=mark_scheme.paper.syllabus_code,
+        year=mark_scheme.paper.year,
+        session=mark_scheme.paper.session,
+        paper=mark_scheme.paper.paper,
+        paper_number=mark_scheme.paper.paper_number,
+        variant=mark_scheme.paper.variant,
+        question_bank_source_filename=question_bank.paper.original_filename,
+        mark_scheme_source_filename=mark_scheme.paper.original_filename,
+        links=links,
+        summary=LinkSummary(
+            status=summary_status,
+            expected_question_refs=len(question_nodes),
+            linked_refs=linked_refs,
+            question_only_refs=question_only,
+            mark_scheme_only_refs=mark_scheme_only,
+            mark_mismatches=mark_mismatches,
+            review_items=review_items,
+        ),
+    )
+    return LinkingResult(
+        status="linked",
+        message="Question paper and mark scheme linked deterministically.",
+        linked_question_bank=linked_bank,
+    )
+
+
+def linked_question_bank_json(linked_bank: LinkedQuestionBank) -> str:
+    return json.dumps(
+        linked_bank.model_dump(mode="json"), ensure_ascii=False, indent=2
+    )
+
+
+def save_linked_question_bank(linked_bank: LinkedQuestionBank) -> Path:
+    question_stem = Path(linked_bank.question_bank_source_filename).stem
+    linked_stem = re.sub(r"_qp_", "_", question_stem, count=1)
+    destination = LINKED_PROCESSED_DIR / f"{linked_stem}_linked.json"
+    try:
+        LINKED_PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
+        destination.write_text(
+            linked_question_bank_json(linked_bank), encoding="utf-8"
+        )
+    except OSError as exc:
+        raise LinkedQuestionBankSaveError(
+            f"Could not save the linked question bank to {destination}."
+        ) from exc
+    return destination
 
 
 def save_mark_scheme(mark_scheme: MarkScheme) -> Path:
