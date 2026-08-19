@@ -30,3 +30,12 @@ data/processed/linked/*
 !data/processed/syllabi/
 data/processed/syllabi/*
 !data/processed/syllabi/.gitkeep
+!data/processed/mappings/
+data/processed/mappings/*
+!data/processed/mappings/.gitkeep
+!data/processed/eligibility/
+data/processed/eligibility/*
+!data/processed/eligibility/.gitkeep
+!data/processed/candidate_selections/
+data/processed/candidate_selections/*
+!data/processed/candidate_selections/.gitkeep

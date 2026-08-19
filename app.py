@@ -2,13 +2,38 @@ import re
 from pathlib import Path
 
 import streamlit as st
+from pydantic import ValidationError
 
+from services.generation_candidate_selection import (
+    GenerationCandidateRequest,
+    GenerationCandidateSelectionBuildError,
+    GenerationCandidateSelectionResult,
+    GenerationCandidateSelectionSaveError,
+    build_generation_candidate_selection,
+    generation_candidate_selection_json,
+    save_generation_candidate_selection,
+)
 from services.guardrails import (
     GuardrailResult,
     guard_can_link_documents,
     guard_can_map_to_syllabus,
     guard_can_use_syllabus,
     guard_question_bank_syllabus_compatibility,
+)
+from services.generation_eligibility import (
+    GenerationEligibilityBuildError,
+    GenerationEligibilitySaveError,
+    QuestionGenerationEligibilityArtifact,
+    build_question_generation_eligibility,
+    question_generation_eligibility_json,
+    save_question_generation_eligibility,
+)
+from services.syllabus_mapping import (
+    MappingSaveError,
+    QuestionSyllabusMapping,
+    map_linked_question_bank_to_syllabus,
+    question_syllabus_mapping_json,
+    save_question_syllabus_mapping,
 )
 
 from services.openai_service import (
@@ -437,6 +462,521 @@ def display_guardrail_status(results: list[tuple[str, GuardrailResult]]) -> None
             )
 
 
+def syllabus_outcome_options(
+    syllabus: CambridgeSyllabus,
+) -> list[tuple[str, str]]:
+    options: list[tuple[str, str]] = []
+    for topic in syllabus.topics:
+        for subtopic in topic.subtopics:
+            for outcome in subtopic.learning_outcomes:
+                label = (
+                    f"{subtopic.subtopic_number} | "
+                    f"{outcome.curriculum_level.title()} | {outcome.text}"
+                )
+                options.append((outcome.outcome_id, label))
+    return options
+
+
+def _visual_label(value: bool | None) -> str:
+    if value is None:
+        return "Unknown"
+    return "Yes" if value else "No"
+
+
+def display_generation_candidate_selection(
+    result: GenerationCandidateSelectionResult,
+    syllabus: CambridgeSyllabus,
+    saved_path: Path | None = None,
+) -> None:
+    outcome_labels = dict(syllabus_outcome_options(syllabus))
+    request = result.request
+    summary = result.summary
+    validation_status = result.validation.status if result.validation else "not available"
+
+    st.subheader("Candidate-selection request")
+    marks_label = "Any marks"
+    if request.exact_marks is not None:
+        marks_label = f"Exactly {request.exact_marks}"
+    elif request.min_marks is not None or request.max_marks is not None:
+        marks_label = (
+            f"{request.min_marks if request.min_marks is not None else 'Any'}"
+            f"–{request.max_marks if request.max_marks is not None else 'Any'}"
+        )
+    with st.container(border=True):
+        st.write(
+            f"**Target outcome:** "
+            f"{outcome_labels.get(request.target_outcome_ids[0], request.target_outcome_ids[0])}"
+        )
+        request_row = st.container(horizontal=True)
+        request_row.metric("Question type", request.question_type.replace("_", " ").title())
+        request_row.metric("Route", request.candidate_route.title())
+        request_row.metric("Marks", marks_label)
+        request_row.metric("Visual policy", request.visual_policy.replace("_", " ").title())
+        request_row.metric(
+            "Single outcome", "Required" if request.single_outcome_only else "Not required"
+        )
+        request_row.metric("Maximum candidates", request.max_candidates)
+
+    st.subheader("Candidate-selection result")
+    result_row = st.container(horizontal=True)
+    result_row.metric("Selection policy", result.selection_policy_version)
+    result_row.metric("Eligibility policy", result.source_eligibility_policy_version)
+    result_row.metric("Eligible pool", summary.eligible_pool_size)
+    result_row.metric("Filtered", summary.filtered_candidate_count)
+    result_row.metric("Returned", summary.returned_candidate_count)
+    result_row.metric("Truncated", "Yes" if summary.truncated else "No")
+    result_row.metric("Validation", validation_status.upper())
+
+    if validation_status == "pass":
+        st.success("Candidate selection passed deterministic validation.")
+    elif validation_status == "fail":
+        st.error("Candidate selection failed deterministic validation.")
+    else:
+        st.warning("Candidate-selection validation is not available.")
+
+    if summary.rejection_counts:
+        st.subheader("Rejection diagnostics")
+        st.dataframe(
+            [
+                {"Reason code": reason.value, "Count": count}
+                for reason, count in summary.rejection_counts.items()
+            ],
+            hide_index=True,
+            key="candidate_selection_rejection_counts",
+        )
+        st.caption(
+            "Rejection counts are not mutually exclusive; one historical source "
+            "can contribute more than one rejection reason."
+        )
+    if result.rejected_candidates:
+        with st.expander("Compact rejected-source diagnostics"):
+            st.dataframe(
+                [
+                    {
+                        "Source identity": item.source_identity_key,
+                        "Question ref": item.question_ref,
+                        "Reason codes": ", ".join(
+                            reason.value for reason in item.reason_codes
+                        ),
+                    }
+                    for item in result.rejected_candidates
+                ],
+                hide_index=True,
+                key="candidate_selection_rejected_refs",
+            )
+
+    if not result.candidates:
+        st.info(
+            "No eligible historical source questions match the selected constraints."
+        )
+    else:
+        st.subheader("Ranked source candidates")
+        rows = []
+        for rank, candidate in enumerate(result.candidates, start=1):
+            rows.append(
+                {
+                    "Rank": rank,
+                    "Question ref": candidate.question_ref,
+                    "Source paper": candidate.source_filename,
+                    "Year/session": (
+                        f"{candidate.source_year or '—'} / "
+                        f"{candidate.source_session or '—'}"
+                    ),
+                    "Marks": candidate.marks,
+                    "Primary outcome": candidate.primary_outcome_id or "—",
+                    "Matched outcomes": ", ".join(candidate.matched_outcome_ids),
+                    "Accepted outcomes": len(candidate.accepted_outcome_ids),
+                    "Multi-outcome": "Yes" if candidate.is_multi_outcome else "No",
+                    "Source route": candidate.source_candidate_route or "—",
+                    "Question visual": _visual_label(candidate.has_visual_question),
+                    "Answer visual": _visual_label(candidate.has_visual_answer),
+                }
+            )
+        st.dataframe(rows, hide_index=True, key="generation_candidate_ranked_table")
+        st.caption(
+            "Ranking is an explainable source-selection order, not a quality or "
+            "difficulty score."
+        )
+
+        for rank, candidate in enumerate(result.candidates, start=1):
+            with st.expander(
+                f"Rank {rank} — {candidate.question_ref} — {candidate.source_filename}"
+            ):
+                source_box = st.container(border=True)
+                source_box.write("**Source**")
+                source_box.write(f"Rank: {rank}")
+                source_box.write(f"Question ref: {candidate.question_ref}")
+                source_box.write(f"Question ID: {candidate.question_id or '—'}")
+                source_box.write(f"Question path: {candidate.question_path or '—'}")
+                source_box.write(f"Source filename: {candidate.source_filename}")
+                source_box.write(f"Source identity: {candidate.source_identity_key}")
+                source_box.write(f"Year: {candidate.source_year or '—'}")
+                source_box.write(f"Session: {candidate.source_session or '—'}")
+                source_box.write(f"Component: {candidate.component_number or '—'}")
+                source_box.write(f"Variant: {candidate.variant or '—'}")
+                source_box.write(
+                    f"Historical source route: "
+                    f"{candidate.source_candidate_route or '—'}"
+                )
+                source_box.write(
+                    f"Marks: {candidate.marks if candidate.marks is not None else '—'}"
+                )
+
+                mapping_box = st.container(border=True)
+                mapping_box.write("**Mapping**")
+                mapping_box.write(
+                    f"Primary outcome: {candidate.primary_outcome_id or '—'}"
+                )
+                mapping_box.write(
+                    "Matched outcomes: "
+                    + (", ".join(candidate.matched_outcome_ids) or "—")
+                )
+                mapping_box.write(
+                    "Accepted outcomes: "
+                    + (", ".join(candidate.accepted_outcome_ids) or "—")
+                )
+                mapping_box.write(
+                    f"Multi-outcome: {'Yes' if candidate.is_multi_outcome else 'No'}"
+                )
+
+                question_box = st.container(border=True)
+                question_box.write("**Question**")
+                question_box.write(candidate.question_text or "—")
+                if (
+                    candidate.question_context
+                    and candidate.question_context != candidate.question_text
+                ):
+                    question_box.write(
+                        f"**Inherited context:** {candidate.question_context}"
+                    )
+                question_box.write(
+                    f"Question visual: {_visual_label(candidate.has_visual_question)}"
+                )
+                question_box.write(
+                    f"Answer visual: {_visual_label(candidate.has_visual_answer)}"
+                )
+
+                if candidate.question_type == "multiple_choice":
+                    answer_box = st.container(border=True)
+                    answer_box.write("**MCQ internal/reference evidence**")
+                    if candidate.options is not None:
+                        for option, text in candidate.options.model_dump().items():
+                            answer_box.write(f"**{option}.** {text}")
+                    answer_box.write(
+                        f"**Correct option:** {candidate.correct_option or '—'}"
+                    )
+                else:
+                    answer_box = st.container(border=True)
+                    answer_box.write("**Structured-theory answer evidence**")
+                    answer_box.write(
+                        f"**Answer text:** {candidate.answer_text or '—'}"
+                    )
+                    if candidate.mark_points:
+                        answer_box.write("**Mark points:**")
+                        for point in candidate.mark_points:
+                            code = f"{point.code}: " if point.code else ""
+                            marks = (
+                                f" [{point.marks} marks]"
+                                if point.marks is not None
+                                else ""
+                            )
+                            answer_box.write(f"- {code}{point.text}{marks}")
+                    else:
+                        answer_box.write("No separate mark points stored.")
+
+                ranking_box = st.container(border=True)
+                ranking_box.write("**Ranking signals**")
+                ranking_box.write(
+                    f"Primary outcome match: "
+                    f"{'Yes' if candidate.ranking_key.primary_match else 'No'}"
+                )
+                ranking_box.write(
+                    f"Unrelated accepted outcomes: "
+                    f"{candidate.ranking_key.unrelated_outcome_count}"
+                )
+                ranking_box.write(
+                    f"Accepted outcome count: "
+                    f"{candidate.ranking_key.accepted_outcome_count}"
+                )
+                ranking_box.write(
+                    f"Mark distance: "
+                    f"{candidate.ranking_key.mark_distance if candidate.ranking_key.mark_distance is not None else 'Not applied'}"
+                )
+                ranking_box.write(
+                    f"Source year tie-break: "
+                    f"{candidate.ranking_key.source_year or 'Unknown'}"
+                )
+
+    json_text = generation_candidate_selection_json(result)
+    with st.expander("View candidate-selection JSON"):
+        st.json(result.model_dump(mode="json"))
+    st.download_button(
+        "Download Candidate Selection JSON",
+        data=json_text,
+        file_name=(
+            saved_path.name
+            if saved_path is not None
+            else "generation_candidate_selection.json"
+        ),
+        mime="application/json",
+        key="download_generation_candidate_selection",
+    )
+
+def display_generation_eligibility(
+    artifact: QuestionGenerationEligibilityArtifact,
+    mapping: QuestionSyllabusMapping,
+    saved_path: Path | None = None,
+) -> None:
+    st.header("Generation eligibility")
+    summary = artifact.summary
+    paper_types = sorted({entry.paper_type for entry in artifact.entries})
+    candidate_routes = sorted(
+        {entry.candidate_route for entry in artifact.entries if entry.candidate_route}
+    )
+    validation_status = (
+        artifact.validation.status if artifact.validation else "not available"
+    )
+
+    metadata = st.container(horizontal=True)
+    metadata.metric("Policy version", artifact.policy_version)
+    metadata.metric("Component", artifact.component_number or "—")
+    metadata.metric(
+        "Paper type",
+        ", ".join(value.replace("_", " ") for value in paper_types) or "—",
+    )
+    metadata.metric("Candidate route", ", ".join(candidate_routes) or "—")
+    metadata.metric(
+        "Year compatibility", artifact.year_compatibility.replace("_", " ")
+    )
+    metadata.metric("Validation", validation_status.replace("_", " ").upper())
+
+    total = summary.total_question_refs
+    eligible_rate = summary.eligible_refs / total if total else 0.0
+    review_rate = summary.needs_review_refs / total if total else 0.0
+    excluded_rate = summary.excluded_refs / total if total else 0.0
+    counts = st.container(horizontal=True)
+    counts.metric("Total refs", total)
+    counts.metric("Eligible", summary.eligible_refs)
+    counts.metric("Eligible %", f"{eligible_rate:.1%}")
+    counts.metric("Needs review", summary.needs_review_refs)
+    counts.metric("Needs-review %", f"{review_rate:.1%}")
+    counts.metric("Excluded", summary.excluded_refs)
+    counts.metric("Excluded %", f"{excluded_rate:.1%}")
+
+    if artifact.year_compatibility == "historical_out_of_range":
+        st.info(
+            "This historical paper predates the selected syllabus edition. "
+            "Year compatibility is audit metadata and does not itself affect eligibility."
+        )
+    if "practical" in paper_types:
+        st.info(
+            "Practical and alternative-to-practical questions remain stored, but "
+            "generation from them is outside the current MVP scope."
+        )
+
+    if artifact.validation is None:
+        st.warning("Eligibility validation is not available.")
+    elif artifact.validation.status == "fail":
+        st.error("Generation eligibility validation failed.")
+    elif artifact.validation.status == "pass_with_warnings":
+        st.warning("Generation eligibility validation passed with warnings.")
+    else:
+        st.success("Generation eligibility validation passed.")
+    if summary.status == "pass_with_warnings":
+        st.warning(
+            "Eligibility evaluation completed with review or excluded references."
+        )
+
+    status_filter = st.selectbox(
+        "Filter eligibility entries",
+        ("all", "eligible", "needs_review", "excluded"),
+        format_func=lambda value: value.replace("_", " ").title(),
+        key="generation_eligibility_status_filter",
+    )
+    filtered_entries = [
+        entry
+        for entry in artifact.entries
+        if status_filter == "all" or entry.eligibility_status == status_filter
+    ]
+    rows = []
+    for entry in filtered_entries:
+        visual_dependencies = []
+        if entry.has_visual_question:
+            visual_dependencies.append("question")
+        if entry.has_visual_answer:
+            visual_dependencies.append("answer")
+        rows.append(
+            {
+                "Question ref": entry.question_ref,
+                "Eligibility": entry.eligibility_status.replace("_", " "),
+                "Mapping": entry.mapping_status.replace("_", " "),
+                "Current compatibility": (
+                    entry.current_syllabus_compatibility.replace("_", " ")
+                ),
+                "Primary outcome": entry.primary_outcome_id or "—",
+                "Reason codes": ", ".join(
+                    reason.value for reason in entry.reason_codes
+                )
+                or "—",
+                "Visual dependency": ", ".join(visual_dependencies) or "None/unknown",
+            }
+        )
+    st.dataframe(
+        rows,
+        hide_index=True,
+        key="generation_eligibility_table",
+    )
+    if not rows:
+        st.caption("No entries match the selected filter.")
+
+    non_eligible = [
+        entry for entry in artifact.entries if entry.eligibility_status != "eligible"
+    ]
+    if non_eligible:
+        mapping_by_ref = {link.question_ref: link for link in mapping.links}
+        with st.expander("Review and excluded references", expanded=True):
+            for entry in non_eligible:
+                st.write(
+                    f"**{entry.question_ref} — "
+                    f"{entry.eligibility_status.replace('_', ' ').upper()}**"
+                )
+                st.write(
+                    "**Reason codes:** "
+                    + (
+                        ", ".join(reason.value for reason in entry.reason_codes)
+                        or "—"
+                    )
+                )
+                st.write(
+                    f"**Mapping:** {entry.mapping_status.replace('_', ' ')}; "
+                    "**current compatibility:** "
+                    f"{entry.current_syllabus_compatibility.replace('_', ' ')}"
+                )
+                mapped = mapping_by_ref.get(entry.question_ref)
+                if mapped and mapped.review_reasons:
+                    st.caption(
+                        "Mapping review: " + "; ".join(mapped.review_reasons)
+                    )
+
+    if artifact.validation and artifact.validation.issues:
+        with st.expander("Eligibility validation issues"):
+            st.dataframe(
+                [
+                    {
+                        "Severity": issue.severity.upper(),
+                        "Code": issue.code,
+                        "Question": issue.question_ref or "—",
+                        "Message": issue.message,
+                    }
+                    for issue in artifact.validation.issues
+                ],
+                hide_index=True,
+                key="generation_eligibility_validation_issues",
+            )
+
+    json_text = question_generation_eligibility_json(artifact)
+    with st.expander("View eligibility JSON"):
+        st.json(artifact.model_dump(mode="json"))
+    download_name = (
+        saved_path.name
+        if saved_path is not None
+        else "generation_eligibility.json"
+    )
+    st.download_button(
+        "Download Generation Eligibility JSON",
+        data=json_text,
+        file_name=download_name,
+        mime="application/json",
+        key="download_generation_eligibility",
+    )
+
+def display_question_syllabus_mapping(mapping: QuestionSyllabusMapping) -> None:
+    st.header("Question-to-Syllabus Mapping Summary")
+    summary = mapping.summary
+    metrics = st.container(horizontal=True)
+    metrics.metric("Status", summary.status.replace("_", " ").upper())
+    metrics.metric("Total refs", summary.total_question_refs)
+    metrics.metric("Mapped", summary.mapped_refs)
+    metrics.metric("Multiple-outcome", summary.multi_mapped_refs)
+    metrics.metric("Needs review", summary.review_refs)
+    metrics.metric("Uncertain", summary.uncertain_refs)
+    metrics.metric("Unmapped", summary.unmapped_refs)
+    metrics.metric("Not compatible", summary.not_compatible_refs)
+    metrics.metric("Unique outcomes", summary.syllabus_outcomes_used)
+
+    selected_index = st.selectbox(
+        "Select mapped question reference",
+        range(len(mapping.links)),
+        format_func=lambda index: mapping.links[index].question_ref,
+        key="selected_syllabus_mapping_ref",
+    )
+    link = mapping.links[selected_index]
+    if link.mapping_status in {"needs_review", "uncertain", "unmapped", "not_compatible"}:
+        st.warning(f"Mapping status: {link.mapping_status.replace('_', ' ').upper()}")
+    with st.container(border=True):
+        st.subheader("Question")
+        st.write(f"**Reference:** {link.question_ref}")
+        st.write(f"**Text:** {link.question_text or '—'}")
+        if link.question_context and link.question_context != link.question_text:
+            st.write(f"**Inherited context:** {link.question_context}")
+        st.write(f"**Marks:** {link.question_marks if link.question_marks is not None else '—'}")
+        st.write(f"**Mark-scheme evidence:** {link.mark_scheme_evidence or '—'}")
+    with st.container(border=True):
+        st.subheader("Syllabus mapping")
+        st.write(
+            f"**Current compatibility:** {link.current_syllabus_compatibility.replace('_', ' ')}"
+        )
+        st.write(f"**Historically aligned:** {'Yes' if link.historical_alignment else 'No'}")
+        if link.fallback_used:
+            st.caption("Broad component-eligible fallback was used.")
+        if link.review_reasons:
+            st.write("**Review reasons:** " + "; ".join(link.review_reasons))
+        if link.mapper_notes:
+            st.caption(link.mapper_notes)
+        if not link.mapped_outcomes:
+            st.write("No syllabus outcome was accepted for this question.")
+        for outcome in link.mapped_outcomes:
+            with st.container(border=True):
+                st.write(f"**{outcome.outcome_id}**")
+                st.write(f"{outcome.topic_number} {outcome.topic_title}")
+                st.write(f"{outcome.subtopic_number} {outcome.subtopic_title}")
+                st.write(f"**Level:** {outcome.curriculum_level.title()}")
+                st.write(f"**Confidence:** {outcome.confidence:.2f}")
+                st.write(outcome.outcome_text)
+                st.caption(f"Evidence: {outcome.evidence or '—'}")
+
+    if mapping.validation and mapping.validation.issues:
+        with st.expander("Mapping validation issues"):
+            st.dataframe(
+                [
+                    {
+                        "Severity": issue.severity.upper(),
+                        "Code": issue.code,
+                        "Question": issue.question_ref or "—",
+                        "Outcome": issue.outcome_id or "—",
+                        "Message": issue.message,
+                    }
+                    for issue in mapping.validation.issues
+                ],
+                hide_index=True,
+                key="mapping_validation_issues",
+            )
+    json_text = question_syllabus_mapping_json(mapping)
+    with st.expander("View mapping JSON"):
+        st.json(mapping.model_dump(mode="json"))
+    st.download_button(
+        "Download Question-Syllabus Mapping JSON",
+        data=json_text,
+        file_name=(
+            f"{Path(mapping.question_source_filename).stem}_to_"
+            f"{mapping.syllabus_code}_{mapping.syllabus_exam_year_from}_"
+            f"{mapping.syllabus_exam_year_to}.json"
+        ),
+        mime="application/json",
+        key="download_question_syllabus_mapping",
+    )
+
+
 def display_analysis(bank: QuestionBank) -> None:
     st.header("Paper Summary")
     summary = bank.paper
@@ -573,6 +1113,13 @@ st.session_state.setdefault("linked_question_bank", None)
 st.session_state.setdefault("linked_processed_path", None)
 st.session_state.setdefault("extracted_syllabus", None)
 st.session_state.setdefault("syllabus_processed_path", None)
+st.session_state.setdefault("question_syllabus_mapping", None)
+st.session_state.setdefault("mapping_processed_path", None)
+st.session_state.setdefault("generation_eligibility", None)
+st.session_state.setdefault("eligibility_processed_path", None)
+st.session_state.setdefault("generation_candidate_request", None)
+st.session_state.setdefault("generation_candidate_selection", None)
+st.session_state.setdefault("candidate_selection_processed_path", None)
 
 subject = st.selectbox("Subject", SUBJECTS)
 level = st.selectbox("Level", LEVELS)
@@ -602,6 +1149,13 @@ if st.button("Extract Syllabus"):
                 syllabus_path = save_cambridge_syllabus(syllabus)
             st.session_state.extracted_syllabus = syllabus
             st.session_state.syllabus_processed_path = syllabus_path
+            st.session_state.question_syllabus_mapping = None
+            st.session_state.mapping_processed_path = None
+            st.session_state.generation_eligibility = None
+            st.session_state.eligibility_processed_path = None
+            st.session_state.generation_candidate_request = None
+            st.session_state.generation_candidate_selection = None
+            st.session_state.candidate_selection_processed_path = None
             st.success(f"Syllabus saved to {syllabus_path}.")
         except UnsupportedSyllabusError as exc:
             st.error(str(exc))
@@ -642,6 +1196,13 @@ if st.button("Extract Mark Scheme"):
             st.session_state.mark_scheme_processed_path = mark_scheme_path
             st.session_state.linked_question_bank = None
             st.session_state.linked_processed_path = None
+            st.session_state.question_syllabus_mapping = None
+            st.session_state.mapping_processed_path = None
+            st.session_state.generation_eligibility = None
+            st.session_state.eligibility_processed_path = None
+            st.session_state.generation_candidate_request = None
+            st.session_state.generation_candidate_selection = None
+            st.session_state.candidate_selection_processed_path = None
             st.success(f"Mark scheme saved to {mark_scheme_path}.")
         except MissingAPIKeyError as exc:
             st.error(str(exc))
@@ -677,6 +1238,13 @@ if st.button("Analyse Question Paper", type="primary"):
             st.session_state.processed_path = processed_path
             st.session_state.linked_question_bank = None
             st.session_state.linked_processed_path = None
+            st.session_state.question_syllabus_mapping = None
+            st.session_state.mapping_processed_path = None
+            st.session_state.generation_eligibility = None
+            st.session_state.eligibility_processed_path = None
+            st.session_state.generation_candidate_request = None
+            st.session_state.generation_candidate_selection = None
+            st.session_state.candidate_selection_processed_path = None
             st.success(f"Question bank saved to {processed_path}.")
         except MissingAPIKeyError as exc:
             st.error(str(exc))
@@ -729,6 +1297,13 @@ if (
                 linked_path = save_linked_question_bank(result.linked_question_bank)
                 st.session_state.linked_question_bank = result.linked_question_bank
                 st.session_state.linked_processed_path = linked_path
+                st.session_state.question_syllabus_mapping = None
+                st.session_state.mapping_processed_path = None
+                st.session_state.generation_eligibility = None
+                st.session_state.eligibility_processed_path = None
+                st.session_state.generation_candidate_request = None
+                st.session_state.generation_candidate_selection = None
+                st.session_state.candidate_selection_processed_path = None
                 st.success(f"Linked question bank saved to {linked_path}.")
             except LinkedQuestionBankSaveError as exc:
                 st.error(str(exc))
@@ -787,3 +1362,311 @@ elif (
         )
     )
 display_guardrail_status(guardrail_results)
+
+if (
+    st.session_state.linked_question_bank is not None
+    and st.session_state.extracted_syllabus is not None
+):
+    mapping_guard = guard_can_map_to_syllabus(
+        st.session_state.linked_question_bank,
+        st.session_state.extracted_syllabus,
+    )
+    if (
+        mapping_guard.compatibility is not None
+        and mapping_guard.compatibility.year_compatibility
+        == "historical_out_of_range"
+    ):
+        st.warning(
+            "Compatibility analysis only: this paper predates the selected "
+            "syllabus edition."
+        )
+    if st.button(
+        "Map Questions to Syllabus",
+        disabled=not mapping_guard.allowed,
+    ):
+        try:
+            with st.spinner("Mapping mark-bearing questions to syllabus outcomes..."):
+                attempt = map_linked_question_bank_to_syllabus(
+                    st.session_state.linked_question_bank,
+                    st.session_state.extracted_syllabus,
+                    st.session_state.question_bank,
+                )
+                if attempt.mapping is None:
+                    st.error(attempt.message)
+                else:
+                    mapping_path = save_question_syllabus_mapping(attempt.mapping)
+                    st.session_state.question_syllabus_mapping = attempt.mapping
+                    st.session_state.mapping_processed_path = mapping_path
+                    st.session_state.generation_eligibility = None
+                    st.session_state.eligibility_processed_path = None
+                    st.session_state.generation_candidate_request = None
+                    st.session_state.generation_candidate_selection = None
+                    st.session_state.candidate_selection_processed_path = None
+                    st.success(f"Question-syllabus mapping saved to {mapping_path}.")
+        except MissingAPIKeyError as exc:
+            st.error(str(exc))
+        except MappingSaveError as exc:
+            st.error(str(exc))
+        except Exception:
+            st.error("An unexpected error occurred while mapping questions.")
+
+if mapping := st.session_state.question_syllabus_mapping:
+    display_question_syllabus_mapping(mapping)
+
+eligibility_prerequisites = {
+    "QuestionBank": st.session_state.question_bank,
+    "MarkScheme": st.session_state.extracted_mark_scheme,
+    "LinkedQuestionBank": st.session_state.linked_question_bank,
+    "CambridgeSyllabus": st.session_state.extracted_syllabus,
+    "QuestionSyllabusMapping": st.session_state.question_syllabus_mapping,
+}
+missing_eligibility_prerequisites = [
+    name for name, artifact in eligibility_prerequisites.items() if artifact is None
+]
+st.subheader("Generation eligibility")
+if missing_eligibility_prerequisites:
+    st.caption(
+        "Complete these prerequisites first: "
+        + ", ".join(missing_eligibility_prerequisites)
+        + "."
+    )
+if st.button(
+    "Evaluate Generation Eligibility",
+    disabled=bool(missing_eligibility_prerequisites),
+):
+    st.session_state.generation_eligibility = None
+    st.session_state.eligibility_processed_path = None
+    st.session_state.generation_candidate_request = None
+    st.session_state.generation_candidate_selection = None
+    st.session_state.candidate_selection_processed_path = None
+    try:
+        with st.spinner("Evaluating generation eligibility..."):
+            eligibility = build_question_generation_eligibility(
+                st.session_state.question_bank,
+                st.session_state.extracted_mark_scheme,
+                st.session_state.linked_question_bank,
+                st.session_state.extracted_syllabus,
+                st.session_state.question_syllabus_mapping,
+            )
+        st.session_state.generation_eligibility = eligibility
+        if eligibility.validation and eligibility.validation.status == "fail":
+            st.session_state.eligibility_processed_path = None
+            st.session_state.generation_candidate_request = None
+            st.session_state.generation_candidate_selection = None
+            st.session_state.candidate_selection_processed_path = None
+            st.error(
+                "Generation eligibility was produced but failed deterministic validation."
+            )
+        else:
+            eligibility_path = save_question_generation_eligibility(eligibility)
+            st.session_state.eligibility_processed_path = eligibility_path
+            if eligibility.summary.status == "pass_with_warnings":
+                st.warning(
+                    f"Generation eligibility saved to {eligibility_path} with "
+                    "review or excluded references."
+                )
+            else:
+                st.success(
+                    f"Generation eligibility saved to {eligibility_path}."
+                )
+    except GenerationEligibilityBuildError as exc:
+        st.error(f"Cannot evaluate generation eligibility: {exc}")
+    except GenerationEligibilitySaveError as exc:
+        st.error(str(exc))
+    except Exception:
+        st.error("An unexpected error occurred while evaluating generation eligibility.")
+
+if eligibility := st.session_state.generation_eligibility:
+    display_generation_eligibility(
+        eligibility,
+        st.session_state.question_syllabus_mapping,
+        st.session_state.eligibility_processed_path,
+    )
+
+
+candidate_selection_prerequisites = {
+    "QuestionBank": st.session_state.question_bank,
+    "MarkScheme": st.session_state.extracted_mark_scheme,
+    "LinkedQuestionBank": st.session_state.linked_question_bank,
+    "CambridgeSyllabus": st.session_state.extracted_syllabus,
+    "QuestionSyllabusMapping": st.session_state.question_syllabus_mapping,
+    "GenerationEligibility": st.session_state.generation_eligibility,
+}
+missing_candidate_selection_prerequisites = [
+    name
+    for name, artifact in candidate_selection_prerequisites.items()
+    if artifact is None
+]
+st.header("Generation source candidates")
+st.write(
+    "Select historical questions that can be used as reference material for "
+    "future question generation. This step does not generate a new question."
+)
+if missing_candidate_selection_prerequisites:
+    st.caption(
+        "Complete these prerequisites first: "
+        + ", ".join(missing_candidate_selection_prerequisites)
+        + "."
+    )
+    st.button("Select source candidates", disabled=True)
+else:
+    candidate_syllabus = st.session_state.extracted_syllabus
+    outcome_options = syllabus_outcome_options(candidate_syllabus)
+    if not outcome_options:
+        st.warning("The selected syllabus contains no learning outcomes.")
+    else:
+        outcome_labels = dict(outcome_options)
+        marks_mode = st.selectbox(
+            "Marks mode",
+            ("Any marks", "Exact marks", "Marks range"),
+            key="candidate_selection_marks_mode",
+        )
+        with st.form("generation_candidate_selection_form"):
+            selected_outcome_id = st.selectbox(
+                "Target syllabus outcome",
+                [outcome_id for outcome_id, _ in outcome_options],
+                format_func=lambda outcome_id: outcome_labels[outcome_id],
+            )
+            question_type_label = st.segmented_control(
+                "Question type",
+                ("MCQ", "Structured theory"),
+                default="MCQ",
+            )
+            candidate_route_label = st.segmented_control(
+                "Candidate route",
+                ("Core", "Extended", "Any"),
+                default="Extended",
+            )
+            exact_marks = None
+            minimum_marks = None
+            maximum_marks = None
+            if marks_mode == "Exact marks":
+                exact_marks = st.number_input(
+                    "Exact marks", min_value=1, value=1, step=1
+                )
+            elif marks_mode == "Marks range":
+                marks_row = st.container(horizontal=True)
+                minimum_marks = marks_row.number_input(
+                    "Minimum marks", min_value=1, value=1, step=1
+                )
+                maximum_marks = marks_row.number_input(
+                    "Maximum marks", min_value=1, value=2, step=1
+                )
+            visual_policy_label = st.segmented_control(
+                "Visual policy",
+                ("Any", "Require visual", "No visual"),
+                default="Any",
+            )
+            st.caption(
+                "Structured-theory question-side visual metadata may be unknown "
+                "at individual leaf-question level, so strict visual filtering "
+                "can reduce the available source pool."
+            )
+            single_outcome_only = st.checkbox(
+                "Require single-outcome source", value=False
+            )
+            max_candidates = st.number_input(
+                "Maximum candidates",
+                min_value=1,
+                max_value=50,
+                value=10,
+                step=1,
+            )
+            candidate_selection_submitted = st.form_submit_button(
+                "Select source candidates",
+                icon=":material/filter_alt:",
+            )
+
+        if candidate_selection_submitted:
+            st.session_state.generation_candidate_request = None
+            st.session_state.generation_candidate_selection = None
+            st.session_state.candidate_selection_processed_path = None
+            try:
+                question_type = {
+                    "MCQ": "multiple_choice",
+                    "Structured theory": "structured_theory",
+                }[question_type_label]
+                candidate_route = {
+                    "Core": "core",
+                    "Extended": "extended",
+                    "Any": "any",
+                }[candidate_route_label]
+                visual_policy = {
+                    "Any": "any",
+                    "Require visual": "require_visual",
+                    "No visual": "no_visual",
+                }[visual_policy_label]
+                candidate_request = GenerationCandidateRequest(
+                    syllabus_code=candidate_syllabus.syllabus_code,
+                    syllabus_version=candidate_syllabus.syllabus_version,
+                    target_outcome_ids=[selected_outcome_id],
+                    question_type=question_type,
+                    candidate_route=candidate_route,
+                    exact_marks=(
+                        int(exact_marks) if exact_marks is not None else None
+                    ),
+                    min_marks=(
+                        int(minimum_marks)
+                        if minimum_marks is not None
+                        else None
+                    ),
+                    max_marks=(
+                        int(maximum_marks)
+                        if maximum_marks is not None
+                        else None
+                    ),
+                    visual_policy=visual_policy,
+                    single_outcome_only=single_outcome_only,
+                    max_candidates=int(max_candidates),
+                )
+                st.session_state.generation_candidate_request = candidate_request
+                with st.spinner("Selecting deterministic source candidates..."):
+                    candidate_result = build_generation_candidate_selection(
+                        candidate_request,
+                        st.session_state.generation_eligibility,
+                        st.session_state.linked_question_bank,
+                        st.session_state.question_syllabus_mapping,
+                        candidate_syllabus,
+                    )
+                st.session_state.generation_candidate_selection = candidate_result
+                if (
+                    candidate_result.validation is not None
+                    and candidate_result.validation.status == "fail"
+                ):
+                    st.error(
+                        "Candidate selection was produced but failed deterministic "
+                        "validation and was not saved."
+                    )
+                else:
+                    candidate_path = save_generation_candidate_selection(
+                        candidate_result
+                    )
+                    st.session_state.candidate_selection_processed_path = (
+                        candidate_path
+                    )
+                    if candidate_result.candidates:
+                        st.success(
+                            f"Candidate selection saved to {candidate_path}."
+                        )
+                    else:
+                        st.info(
+                            "Candidate selection completed with no matching "
+                            f"sources and was saved to {candidate_path}."
+                        )
+            except ValidationError as exc:
+                st.error(f"Invalid candidate-selection request: {exc}")
+            except GenerationCandidateSelectionBuildError as exc:
+                st.error(f"Cannot select source candidates: {exc}")
+            except GenerationCandidateSelectionSaveError as exc:
+                st.error(str(exc))
+            except Exception:
+                st.error(
+                    "An unexpected error occurred while selecting source candidates."
+                )
+
+if candidate_selection := st.session_state.generation_candidate_selection:
+    display_generation_candidate_selection(
+        candidate_selection,
+        st.session_state.extracted_syllabus,
+        st.session_state.candidate_selection_processed_path,
+    )
