@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import re
 from pathlib import Path
@@ -15,6 +16,9 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 MODEL = "gpt-5.6-terra"
@@ -2524,6 +2528,7 @@ after extraction.
             "OpenAI returned data that did not match the question-bank schema."
         ) from exc
     except openai.APIError as exc:
+        logger.exception("OpenAI question-paper extraction failed.")
         raise AnalysisAPIError(
             "OpenAI could not extract the question paper. Please try again later."
         ) from exc
